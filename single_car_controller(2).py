@@ -185,8 +185,11 @@ import copy
 import logging
 import math
 import re
+import time
+import traceback
 from dataclasses import dataclass
 from enum import Enum, auto
+from types import SimpleNamespace
 
 try:
     import keyboard
@@ -390,14 +393,18 @@ class Config:
     HILL_PARK_STOP_REACH = 0.10       # 判定到达驻车点的距离阈值 m
                                       # 原来 0.20m：误差刚好卡在规则
                                       # 0.2m 边界，实测停车位置偏后。
-    HILL_PARK_HOLD_SPEED = 0.08       # 判定停稳的速度阈值 m/s
+    HILL_PARK_HOLD_SPEED = 0.15       # 判定停稳的速度阈值 m/s
                                       # 只在这里判断「停稳」；一旦锁存
                                       # 5s 保持，就按位置漂移判断，不再
                                       # 被坡道速度噪声反复打断。
     HILL_PARK_HOLD_DRIFT = 0.20       # 保持期间允许的位置漂移 m
     HILL_PARK_HOLD_TIME = 5.0         # 要求保持时间 s
-    HILL_PARK_FRONT_MIN_GAP = 5.2     # 前方车辆中心间距安全下限 m
-                                      # 两辆 4.5m 车约留 0.7m 车距
+    HILL_PARK_FRONT_BUMPER_GAP = 0.40  # 与前方小车的保险杠最小间距 m
+                                      # 用保险杠间距而不是中心间距，
+                                      # 前车更长时也能停得更靠近目标。
+    HILL_PARK_CREEP_THROTTLE = 0.40   # 末段坡道蠕行油门上限
+                                      # 坡道上 0.30 可能起不来，导致停在
+                                      # 目标点前；0.40 配合 |a| 保护。
     HILL_PARK_FRONT_LATERAL = 2.4     # 判定「前方小车」的横向容差 m
     HILL_PARK_LANE_RAMP = 20.0        # 起步变道横向过渡距离 m
     HILL_PARK_LANE_INSET = 0.0        # 变道目标横向内收 m
@@ -541,7 +548,9 @@ class Config:
                                           # 会直接判成压线；留 10cm 更稳。
     VERTICAL_PARK_ENTRY_OVERHANG = 0.05   # 允许车头在入口线外的量 m
     VERTICAL_PARK_SLOT_OCCUPIED_DIST = 1.5  # 判定车位被占的距离 m
-    VERTICAL_PARK_REVERSE_SPEED = 0.45    # 倒车最高速度 m/s（1.62km/h）
+    VERTICAL_PARK_REVERSE_SPEED = 0.40    # 倒车匀速目标 m/s（1.44km/h）
+                                          # 0.45 时速度环在强响应仿真里
+                                          # 容易 0↔0.7 来回摆，降到 0.40
     VERTICAL_PARK_REVERSE_MAX_KMH = 10.0  # 规则要求倒车速度 < 10km/h
     VERTICAL_PARK_REVERSE_CLEAR_STOP = 0.15  # 倒车车身余量刹停（防碰撞）
     VERTICAL_PARK_COLLISION_WARN = 0.15      # 自检：车身边缘余量告警阈值 m
@@ -576,7 +585,9 @@ class Config:
     VERTICAL_PARK_STAGE_REAR_MARGIN = 0.60   # 准备点车尾越过车位后沿的余量 m
                                              # （先驶过车位再倒车）
     VERTICAL_PARK_FRONT_LINE_WARN = 0.35     # 倒车时车头距双黄线降速/回正 m
-    VERTICAL_PARK_FRONT_LINE_STOP = 0.12     # 倒车时车头距双黄线刹停 m
+    VERTICAL_PARK_FRONT_LINE_STOP = 0.03     # 倒车时车头距双黄线刹停 m
+                                              # 移动中主要靠回正+降速，
+                                              # 只有非常贴近时才刹停。
     # 从 single_car_controller0.py 移植的垂直泊车路径规划/后轴跟踪参数
     VERTICAL_PARK_MAX_CURV = 0.36            # 规划路径最大曲率 1/m
     VERTICAL_PARK_MIN_CLEAR = 0.18           # 规划路径与邻车最小间隙 m
@@ -910,6 +921,11 @@ class Config:
     OVERTAKE_COLLISION_GAP = 0.30     # 车身矩形间距低于该值全力制动 m
     OVERTAKE_CAUTION_GAP = 1.00       # 车身矩形间距低于该值降速 m
     OVERTAKE_NEAR_SPEED = 2.0         # 接近障碍物时速度上限 m/s
+
+    # ---- 常驻模式 ----
+    # True：一个场景结束后不退出，重新连接并等待下一个场景；
+    #       Ctrl+C 退出。False：跑完一个场景就退出（调试用）。
+    RESIDENT_MODE = True
 
 
 
@@ -4388,6 +4404,9 @@ class SingleCarController:
             trajectory_override=steer_traj,
             lookahead_override=lookahead,
             decel_limit=self.cfg.LI_TARGET_DECEL_RATE,
+            # 左偏超车时贴近双黄线/实线会触发降速，并给一点远离线的
+            # 转向偏置，避免超车过程压线。
+            line_bias_gain=0.15,
         )
 
     # ---------- 环岛驶入、驶出专项控制 ----------
@@ -4933,8 +4952,11 @@ class SingleCarController:
             msg, pos, yaw, traj)
         ref_traj = override or traj
 
-        # 前方小车安全间距：中心间距低于 6m 时刹停，避免坡道上追尾
+        # 前方小车安全间距：按「保险杠间距」而不是中心间距刹停。
+        # 用中心间距 5.2m 时，遇到较长前车或目标点贴近前车，会提前
+        # 1m 以上停住（表现为停止位靠后）；改按车身长度折算。
         front_gap = float("inf")
+        front_ob = None
         cos_y, sin_y = math.cos(yaw), math.sin(yaw)
         for ob in msg.obstacles:
             if ob.type not in VEHICLE_TYPES:
@@ -4947,8 +4969,20 @@ class SingleCarController:
                 continue
             if lateral > self.cfg.HILL_PARK_FRONT_LATERAL:
                 continue
-            front_gap = min(front_gap, math.hypot(dx, dy))
-        front_blocked = front_gap <= self.cfg.HILL_PARK_FRONT_MIN_GAP
+            gap = math.hypot(dx, dy)
+            if gap < front_gap:
+                front_gap = gap
+                front_ob = ob
+        front_bumper = float("inf")
+        if front_ob is not None:
+            front_bumper = (
+                front_gap
+                - msg.main_vehicle.length * 0.5
+                - max(float(getattr(front_ob, "length", 0.0) or 4.5),
+                      0.0) * 0.5
+            )
+        front_blocked = (
+            front_bumper <= self.cfg.HILL_PARK_FRONT_BUMPER_GAP)
 
         # 已在驻车点：按位置锁存保持。坡道停车后速度传感器噪声常在
         # 0.1~0.2m/s，不能再用瞬时速度反复打断 5s 保持。
@@ -5000,12 +5034,12 @@ class SingleCarController:
 
         raw_target = self._hill_park_target_speed(msg)
 
-        # 前方有车：按剩余安全间距限速，保证不碰撞
-        if math.isfinite(front_gap):
+        # 前方有车：按剩余保险杠间距限速，保证不碰撞
+        if math.isfinite(front_bumper):
             raw_target = min(
                 raw_target,
-                max(0.0, (front_gap
-                          - self.cfg.HILL_PARK_FRONT_MIN_GAP) * 0.8),
+                max(0.0, (front_bumper
+                          - self.cfg.HILL_PARK_FRONT_BUMPER_GAP) * 0.8),
             )
 
         # 禁压线：最后一段也做降速保护，避免贴双黄线
@@ -5051,11 +5085,19 @@ class SingleCarController:
                         self.cfg.HILL_PARK_BRAKE_CAP,
                     )
                 elif raw_target > 0.05 and speed < raw_target - 0.05:
-                    # 上坡需要足够油门克服重力；原来上限 0.25 在低速时
-                    # 容易停在目标点前，现在略微提高并保留加速度保护。
-                    vc.throttle = clamp(
-                        0.14 + 0.25 * (raw_target - speed), 0.10, 0.30
+                    # 上坡需要足够油门克服重力；坡道上 0.30 有时起不来，
+                    # 会停在目标点前（表现为停止位靠后）。上限提到 0.40，
+                    # 仍然由下面的实测 |a| 保护兜底。
+                    thr = clamp(
+                        0.14 + 0.25 * (raw_target - speed),
+                        0.12, self.cfg.HILL_PARK_CREEP_THROTTLE
                     )
+                    if (speed < 0.05
+                            and d > self.cfg.HILL_PARK_STOP_REACH + 0.10):
+                        # 已停住但还没到点：给一脚明确的坡道起步油门，
+                        # 防止小油门抵不过重力、车一直停不进来。
+                        thr = max(thr, 0.30)
+                    vc.throttle = thr
                     vc.brake = 0.0
                 else:
                     vc.throttle = 0.0
@@ -9829,6 +9871,7 @@ class SingleCarController:
         self._park_throttle_cap = 0.004      # 垂直泊车自适应油门上限定
                                              # （从极小值按实测加速度放大）
         self._park_last_phase = None         # 上一个泊车阶段（换向重软起步）
+        self._park_rev_speed_f = None        # 倒车速度低通（匀速更稳）
         # 解析倒车路径的圆弧段信息 (s0, 弧长, 带符号曲率)，供前馈直接使用
         self._park_v_arc = None
         self._park_v_rear_path = None   # 后轴轨迹（中心轨迹沿行进方向平移得到）
@@ -10427,7 +10470,17 @@ class SingleCarController:
         return throttle, brake
 
     def _control_overtake5(self, msg: SimCarMsg) -> VehicleControl:
-        """左侧车道超车（规则 2.14，controller5 移植）。"""
+        """左侧车道超车（规则 2.14，controller5 移植）。
+
+        复杂路况超车（规则 2.15）不是同一条流程：它用 li.py 的
+        OVERTAKE 分支（按静态路线跟车 + 锁存左偏超车）。之前这里
+        无条件走 controller5 的左车道超车逻辑，复杂路况场景里
+        找不到左车道/被邻车 OBB 判成碰撞时会一直 hard_stop，
+        表现为「一开始就不动」。
+        """
+        name = (msg.scene_status.sub_scene_name or "").lower()
+        if "复杂路况" in name or "complex" in name:
+            return self._control_li_overtake(msg)
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
         self._update_longitudinal_state(msg)
@@ -13171,6 +13224,35 @@ class SingleCarController:
             end = self._target_point(msg)
             if end is None:
                 return False
+            want_vertical = (
+                self.scene_kind == SceneKind.VERTICAL_PARK
+                or "垂直" in (msg.scene_status.sub_scene_name or ""))
+            if want_vertical:
+                # 平台上没有下发 PARKING_SLOT 时，仍必须按「车尾先入」
+                # 倒车入库；不能直接朝终点前进，否则就是车头先进车位。
+                # 用车位中心=终点、长轴=车位→车道方向，合成一个标准
+                # 垂直车位（深 5.5m × 宽 2.5m）。
+                dx, dy = end.x - pos.x, end.y - pos.y
+                lat = -dx * math.sin(yaw) + dy * math.cos(yaw)
+                side = -1.0 if lat > 0.0 else 1.0
+                entry = (-math.sin(yaw) * side,
+                         math.cos(yaw) * side)
+                ori_z = -math.degrees(math.atan2(entry[1], entry[0]))
+                virtual_slot = SimpleNamespace(
+                    id=-1, pos_x=end.x, pos_y=end.y, pos_z=0.0,
+                    length=5.5, width=2.5, ori_z=ori_z)
+                self._park_slot = virtual_slot
+                self._park_geometry(msg, virtual_slot)
+                if self._park_vertical:
+                    self._park_phase = ParkPhase.APPROACH
+                    self._park_phase_start = msg.scene_status.used_time
+                    print("[park-v] 未检测到车位数据：按终点合成垂直"
+                          "车位，车尾先入倒车")
+                    return True
+                # 合成失败：清掉几何判定，退回终点停车
+                self._park_slot = None
+                self._park_angled = False
+                self._park_parallel = False
             # 无车位信息：按终点直接停车兜底（至少满足「到点停车」）
             self._park_slot = None
             self._park_target = end
@@ -13803,6 +13885,7 @@ class SingleCarController:
             self._park_last_phase = phase
             self._park_throttle_cap = 0.004
             self._park_cmd_frames = 0
+            self._park_rev_speed_f = None
         # 更新纵向加速度估计和评分遥测（原 _vp_* 流程里由
         # _update_longitudinal_state/_record_line_margin 完成）。
         self._update_longitudinal_state(msg)
@@ -14681,22 +14764,12 @@ class SingleCarController:
                             msg, used,
                             f"车尾距后白线 {rear_clear:.2f}m")
                 return self._park_vertical_limit(vc, speed)
-            if side_clear < 0.03:
-                vc.throttle = 0.0
-                vc.brake = 1.0
-                vc.steering = 0.0
-                if speed <= 0.08:
-                    ok, _why = self._park_vertical_pose_ok(msg)
-                    if ok:
-                        return self._park_enter_hold(msg)
-                    if (not self._park_angled
-                            and self._park_adjust_shuttles
-                            < self.cfg.VERTICAL_PARK_ADJUST_MAX
-                            and used < 160.0):
-                        return self._park_vertical_begin_adjust(
-                            msg, used,
-                            f"侧白线余量 {side_clear:.2f}m")
-                return self._park_vertical_limit(vc, speed)
+            # 侧白线不做「行驶中直接刹停」：入场时车身还斜着，整车
+            # 投影很容易被算成压侧线，一停就再也进不去。这里只保留
+            # 遥测；最终是否压线由 _park_vertical_pose_ok 严格判定，
+            # 不满足会揉库重倒。车尾深处的白线仍由上面的 rear_clear
+            # 提前刹停保护。
+            _ = side_clear
 
         # 用户要求：不强制停在正中央，车身完整进入车位、不压车位白线、
         # 航向基本摆正即可驻车。低速时一旦满足就不再往深处倒。
@@ -14829,18 +14902,25 @@ class SingleCarController:
                 target_v = min(target_v, 0.12)
             elif line_clear < 0.20:
                 target_v = min(target_v, 0.25)
-            # 匀速速度环：误差小步修正 + 小死区，避免「一脚油冲高、
-            # 再急刹」造成的速度振荡（实测 0.1~1.2m/s 来回跳）。
-            err = target_v - speed
+            # 匀速速度环：先对实测速度做低通，再接小增益 P 控制。
+            # 这个仿真「小油门 → 大加速度」且速度读数有跳变，直接
+            # 用瞬时速度会出现 0↔0.7m/s 的来回摆，加速度也逼近 5。
+            if self._park_rev_speed_f is None:
+                self._park_rev_speed_f = speed
+            else:
+                self._park_rev_speed_f += 0.25 * (
+                    speed - self._park_rev_speed_f)
+            err = target_v - self._park_rev_speed_f
             if err > 0.05:
-                vc.throttle = min(0.06, max(0.015, err * 0.12))
+                vc.throttle = min(0.03, max(0.006, err * 0.06))
                 vc.brake = 0.0
             elif err < -0.05:
                 vc.throttle = 0.0
-                vc.brake = min(0.35, -err * 0.8)
+                vc.brake = min(0.30, -err * 0.5)
             else:
-                # 死区内保持很小油门抵消滚阻，维持匀速。
-                vc.throttle = 0.015
+                # 死区内给极小油门抵消滚阻，保持匀速（比原来的
+                # 0.015 更小，避免小油门在强响应仿真里冲高）。
+                vc.throttle = 0.006
                 vc.brake = 0.0
         return self._park_vertical_limit(vc, speed)
 
@@ -14866,24 +14946,53 @@ class SingleCarController:
         if half_l <= 0.1 or half_w <= 0.1:
             return float("inf"), float("inf"), False
         c, s = math.cos(axis), math.sin(axis)
-        rx = pos.x - slot.pos_x
-        ry = pos.y - slot.pos_y
-        along = rx * c + ry * s
-        lat = -rx * s + ry * c
-        near = (abs(lat) <= half_w + 1.0
-                and -half_l - 1.0 <= along <= half_l + 1.0)
-        if not near:
-            return float("inf"), float("inf"), False
-        dyaw = norm_angle(yaw - axis)
         half_len = msg.main_vehicle.length * 0.5
         half_wid = msg.main_vehicle.width * 0.5
-        lat_ext = (abs(half_len * math.sin(dyaw))
-                   + abs(half_wid * math.cos(dyaw)))
-        lon_ext = (abs(half_len * math.cos(dyaw))
-                   + abs(half_wid * math.sin(dyaw)))
-        side_clear = half_w - (abs(lat) + lat_ext)
-        rear_clear = (along - lon_ext) - (-half_l)
-        return side_clear, rear_clear, True
+        fx, fy = math.cos(yaw), math.sin(yaw)
+        nx, ny = -fy, fx
+        # 只检查“已经进入车位深度范围”的车身部分。车身还在车道里时，
+        # 用整车的横向投影会误判成压侧白线，把车永远挡在车位外。
+        local = [
+            (-half_len, -half_wid), (-half_len, half_wid),
+            (half_len, -half_wid), (half_len, half_wid),
+            (-half_len, 0.0), (half_len, 0.0),
+            (0.0, -half_wid), (0.0, half_wid),
+            (0.0, 0.0),
+        ]
+        min_along = float("inf")
+        lats: list[float] = []
+        for al, la in local:
+            px = pos.x + fx * al + nx * la
+            py = pos.y + fy * al + ny * la
+            rx, ry = px - slot.pos_x, py - slot.pos_y
+            along_p = rx * c + ry * s
+            lat_p = -rx * s + ry * c
+            min_along = min(min_along, along_p)
+            # 只有落在车位深度范围内的点才参与侧白线判断；入口线外
+            # 是车道，车头/车身还在车道里时不能据此判“压侧线”。
+            if -half_l - 0.20 <= along_p <= half_l + 0.05:
+                lats.append(lat_p)
+        # 车中心还没进车位（还在入口/车道里）时，只保留后白线保护，
+        # 不做侧白线判断：此时车身斜着探入入口，整段车身投影会误判
+        # 成压侧线，把车永远挡在车位外。侧线保护从车中心进入车位后
+        # 才开始，最终姿态再由 _park_vertical_pose_ok 严格校验。
+        rx0 = pos.x - slot.pos_x
+        ry0 = pos.y - slot.pos_y
+        center_along = rx0 * c + ry0 * s
+        rear_clear = min_along + half_l
+        if center_along > half_l - 0.20:
+            return float("inf"), rear_clear, False
+        # 车身在车位侧向的区间：如果整车都在车位某一侧（例如车还
+        # 横在车道里、只把车尾探到入口附近），不算压侧白线。
+        side_clear = float("inf")
+        any_inside = False
+        if lats:
+            lo, hi = min(lats), max(lats)
+            if not (lo > half_w or hi < -half_w):
+                any_inside = True
+                side_clear = half_w - max(abs(lo), abs(hi))
+        rear_clear = min_along + half_l
+        return side_clear, rear_clear, any_inside
 
     def _park_vertical_pose_ok(self, msg: SimCarMsg) -> tuple[bool, str]:
         """判断车辆是否已经停进车位且不压车位白线。
@@ -17546,7 +17655,7 @@ _LI_STRAIGHT, _LI_LEFT_TURN, _LI_RIGHT_TURN = "straight", "left", "right"
 
 
 @dataclass
-class LiLead:
+class LiIntersectionLead:
     obstacle: object
     s: float
     d: float
@@ -17594,13 +17703,13 @@ def _li_planned_movement(path: LiPath, ego_s: float) -> str:
 
 
 def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
-                   ref_yaw=None) -> list[LiLead]:
+                   ref_yaw=None) -> list[LiIntersectionLead]:
     lateral = cfg.FOLLOW_LATERAL if lateral is None else lateral
     x0 = float(msg.pose_gnss.pos_x)
     y0 = float(msg.pose_gnss.pos_y)
     yaw = _li_ego_yaw(msg) if ref_yaw is None else ref_yaw
     cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-    leads: list[LiLead] = []
+    leads: list[LiIntersectionLead] = []
     for ob in msg.obstacles:
         if not _li_is_vehicle(ob):
             continue
@@ -17615,7 +17724,7 @@ def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
         raw_speed = math.hypot(float(ob.vel_x), float(ob.vel_y))
         if raw_speed > cfg.MAX_SPEED + 5.0:
             continue
-        leads.append(LiLead(
+        leads.append(LiIntersectionLead(
             obstacle=ob, s=ego_s + forward, d=side, ds=forward,
             gap=math.hypot(dx, dy), speed=raw_speed,
         ))
@@ -17623,12 +17732,12 @@ def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
     return leads
 
 
-def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiLead]:
+def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiIntersectionLead]:
     x0 = float(msg.pose_gnss.pos_x)
     y0 = float(msg.pose_gnss.pos_y)
     yaw = _li_ego_yaw(msg)
     cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-    result: list[LiLead] = []
+    result: list[LiIntersectionLead] = []
     for ob in msg.obstacles:
         if not _li_is_pedestrian(ob):
             continue
@@ -17640,7 +17749,7 @@ def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiLead]:
             continue
         if abs(side) > cfg.PEDESTRIAN_LATERAL:
             continue
-        result.append(LiLead(
+        result.append(LiIntersectionLead(
             obstacle=ob, s=ego_s + forward, d=side, ds=forward,
             gap=math.hypot(dx, dy),
             speed=math.hypot(float(ob.vel_x), float(ob.vel_y)),
@@ -17885,13 +17994,13 @@ def _li_find_signal(msg, static, path: LiPath, ego_s: float,
 
 
 def _li_cross_traffic_ahead(msg, path, ego_s, cfg,
-                            ego_id=None) -> list[LiLead]:
+                            ego_id=None) -> list[LiIntersectionLead]:
     """路口内可能与本车冲突、且正在移动的车辆。"""
     x0 = float(msg.pose_gnss.pos_x)
     y0 = float(msg.pose_gnss.pos_y)
     yaw = _li_ego_yaw(msg)
     cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-    result: list[LiLead] = []
+    result: list[LiIntersectionLead] = []
     for ob in msg.obstacles:
         if not _li_is_vehicle(ob):
             continue
@@ -17909,7 +18018,7 @@ def _li_cross_traffic_ahead(msg, path, ego_s, cfg,
         speed = math.hypot(float(ob.vel_x), float(ob.vel_y))
         if speed < 0.8:
             continue
-        result.append(LiLead(
+        result.append(LiIntersectionLead(
             obstacle=ob, s=ego_s + forward, d=side, ds=forward,
             gap=math.hypot(dx, dy), speed=speed,
         ))
@@ -18522,24 +18631,73 @@ def front_speed_scalar(front) -> float:
 
 
 # ============================ 入口 ============================
-def main():
+_current_api: SceneAPI | None = None
+
+
+def _retry_current():
+    """重开当前场景元素（热键 Space）。"""
+    if _current_api is not None:
+        _current_api.retry_level()
+
+
+def _skip_current():
+    """跳过当前场景元素（热键 N）。"""
+    if _current_api is not None:
+        _current_api.skip_level()
+
+
+def run_one_scene():
+    """连接一个场景并运行到场景结束；结束后返回，由常驻循环重新连接。"""
+    global _current_api
     api = SceneAPI()
-
-    if keyboard is not None:
-        keyboard.add_hotkey("space", api.retry_level)   # 重开
-        keyboard.add_hotkey("n", api.skip_level)        # 跳关
-
     api.connect()
+    _current_api = api
     static = api.get_scene_static_data()
 
     controller = SingleCarController()
     controller.init_scene(static)
+    try:
+        for msg, frames in api.main_loop():
+            vc = controller.decide(msg)
+            api.set_vehicle_control(vc)
+    finally:
+        try:
+            controller.report()
+        except Exception:
+            traceback.print_exc()
+        _current_api = None
+        print("[结束] 场景结束，等待下一个场景")
 
-    for msg, frames in api.main_loop():
-        vc = controller.decide(msg)
-        api.set_vehicle_control(vc)
 
-    controller.report()
+def main():
+    print("[controller] single_car_controller(2).py | "
+          "垂直泊车=车尾先入+倒车入库+白线保护")
+
+    if keyboard is not None:
+        try:
+            keyboard.add_hotkey("space", _retry_current)  # 重开
+            keyboard.add_hotkey("n", _skip_current)       # 跳关
+            print("[热键] 空格=重开当前元素，N=跳关")
+        except Exception:
+            print("[提示] 热键注册失败（可能需要管理员权限），继续运行")
+
+    if not Config.RESIDENT_MODE:
+        run_one_scene()
+        return
+
+    print("进入常驻模式：场景结束后自动等待下一个场景，Ctrl+C 退出")
+    try:
+        while True:
+            try:
+                run_one_scene()
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                print("[异常] 场景运行失败：")
+                traceback.print_exc()
+                time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("收到 Ctrl+C，退出")
 
 
 if __name__ == "__main__":
