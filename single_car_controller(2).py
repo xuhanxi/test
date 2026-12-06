@@ -121,10 +121,14 @@
         200s 内完成；压线每类 20；碰撞扣 5×v；违反交通信号扣 5×v；
         红灯时车头距停止线 10m 进入检测区，须停在停止线前 0-3m，
         否则扣 20；默认限速 60km/h；|a|≤5 加 10；总分 200。
-        CROSSROADS 选择与自车道路匹配的前方信号灯，红灯/黄灯提前
-        按停车曲线减速，并在停止线前约 1m（车头）锁存制动；绿灯
-        检查路口横向冲突车辆，冲突时在让行点停车；压线、碰撞和
-        加速度保护与其他场景一致。
+        CROSSROADS 选择与自车道路匹配的前方信号灯，进入路口前锁存
+        同一个灯（避免接近停止线时被横向/对向的灯顶替而闯红灯）；
+        红灯/黄灯按 v=sqrt(2as) 提前减速，并按当前车速的制动距离
+        提前触发最终制动，保证车头停在停止线前 0-3m；绿灯检查路口
+        横向冲突车辆，冲突时在让行点停车。闯红灯判定按评分口径改为
+        「车头越过停止线瞬间」的灯态 + 车速快照：越线后才变红不算，
+        越线瞬间是红灯则按该瞬间车速 5*v 记违规，之后灯态变化不再
+        覆盖该快照。压线、碰撞和加速度保护与其他场景一致。
 
     无保护左转评分约束（场景元素评分规则 2.19）：
         200s 内完成；压线每类 20；碰撞扣 5×v；违反交通信号扣 5×v；
@@ -181,6 +185,7 @@ import copy
 import logging
 import math
 import re
+from dataclasses import dataclass
 from enum import Enum, auto
 
 try:
@@ -229,7 +234,12 @@ class Config:
                                    # 时才有足够距离停在 0-3m 区间
     # ---- 绿灯禁行（规则 2.25：绿灯时路口出口阻塞，不得驶入路口） ----
     GREEN_HOLD_DIST = 55.0         # 停止线后该范围内有阻塞车辆 → 不驶入路口 m
-    GREEN_COMMIT_DIST = 6.0        # 车头距停止线该距离内才最终决定驶入 m
+    GREEN_CRUISE_SPEED = 8.0       # 全场景匀速目标 m/s（28.8km/h，|a|≤5 更稳）
+    GREEN_COMMIT_DIST = 15.0       # 车头距停止线该距离内且出口畅通 → 决定驶入 m
+                                   # 15m 处安全停车曲线恰为 8m/s，起步后无需再减速
+    GREEN_ACCEL_RATE = 1.2         # 目标速度上升速率 m/s²（平稳起步，匀速段不抖）
+    GREEN_DECEL_RATE = 2.5         # 目标速度下降速率 m/s²（≤5，留 2.5 余量）
+    GREEN_LINE_BIAS_GAIN = 0.25    # 靠近双黄线/实线时的转向回中增益
     GREEN_HOLD_SPEED = 1.5         # 低于该车速的车辆视为阻塞（排队/静止） m/s
     GREEN_HOLD_LATERAL = 3.0       # 判定车辆「在自车路径上」的横向容差 m
     GREEN_MIN_CLEAR_TIME = 3.0     # 绿灯剩余时间少于该值时不驶入 s
@@ -374,10 +384,26 @@ class Config:
     HILL_PARK_SPEED = 8.0             # 接近驻车点速度上限 m/s（28.8km/h）
     HILL_PARK_DECEL = 2.0             # 停车曲线减速度 m/s²
     HILL_PARK_FINAL_DIST = 8.0        # 距驻车点该距离内改用直接制动
-    HILL_PARK_BRAKE_CAP = 0.50        # 最终制动上限（约 4.0m/s²@B_MAX=8）
-    HILL_PARK_STOP_REACH = 0.20       # 判定到达驻车点的距离阈值 m
-    HILL_PARK_HOLD_SPEED = 0.05       # 判定停稳的速度阈值 m/s
+    HILL_PARK_BRAKE_CAP = 0.55        # 最终制动上限（约 4.1~4.7m/s²，
+                                      # 仍低于规则 5m/s²；0.50 在低速
+                                      # 末段略欠，容易停不到目标点）
+    HILL_PARK_STOP_REACH = 0.10       # 判定到达驻车点的距离阈值 m
+                                      # 原来 0.20m：误差刚好卡在规则
+                                      # 0.2m 边界，实测停车位置偏后。
+    HILL_PARK_HOLD_SPEED = 0.08       # 判定停稳的速度阈值 m/s
+                                      # 只在这里判断「停稳」；一旦锁存
+                                      # 5s 保持，就按位置漂移判断，不再
+                                      # 被坡道速度噪声反复打断。
+    HILL_PARK_HOLD_DRIFT = 0.20       # 保持期间允许的位置漂移 m
     HILL_PARK_HOLD_TIME = 5.0         # 要求保持时间 s
+    HILL_PARK_FRONT_MIN_GAP = 5.2     # 前方车辆中心间距安全下限 m
+                                      # 两辆 4.5m 车约留 0.7m 车距
+    HILL_PARK_FRONT_LATERAL = 2.4     # 判定「前方小车」的横向容差 m
+    HILL_PARK_LANE_RAMP = 20.0        # 起步变道横向过渡距离 m
+    HILL_PARK_LANE_INSET = 0.0        # 变道目标横向内收 m
+                                      # 驻车点是单个目标点，必须对准
+                                      # 车道中心；内收会留下横向误差，
+                                      # 导致停不到目标位置。
     HILL_PARK_LINE_WARN_DIST = 0.65   # 车身边缘余量低于该值降速
     HILL_PARK_LINE_CRITICAL_DIST = 0.20  # 低于该值强制降到 3m/s
     HILL_PARK_LINE_BIAS_GAIN = 0.20   # 靠近禁压线时的转向回中增益
@@ -408,12 +434,34 @@ class Config:
     CROSSROADS_SIGNAL_DECEL = 2.5     # 红灯停车目标变化率 m/s²
     CROSSROADS_RED_APPROACH_SPEED = 3.0  # 红灯最后接近速度 m/s
     CROSSROADS_RED_APPROACH_DIST = 40.0  # 距停止线该距离内限速接近
+    # 十字路口红灯专用：不再在 40m 内一直压到 3m/s，否则目标速度最后
+    # 会在 1.8m 内从 3 骤降到 0，制动跟不上，车头会冲过停止线。
+    # 这里用接近限速 6m/s + 15m，让 v=sqrt(2as) 曲线平滑收到 0。
+    CROSSROADS_STOP_APPROACH_SPEED = 6.0   # 十字路口红灯接近限速 m/s
+    CROSSROADS_STOP_APPROACH_DIST = 15.0   # 该距离内按接近限速 m
     CROSSROADS_YIELD_BRAKE = 0.55     # 让行/红灯保持制动
+    CROSSROADS_STOP_BRAKE_DECEL = 4.0  # 红灯停车按该减速度提前制动 m/s²
+                                      # （取接近实际制动能力，避免停得太早
+                                      #   或太晚；满刹约 0.55 行程 ≈ 4m/s²）
     CROSSROADS_YIELD_DIST = 8.0       # 路口让行点距中心 m
     CROSSROADS_YELLOW_STOP_DIST = 8.0  # 黄灯时距停止线该距离外可安全停车
     CROSSROADS_LINE_WARN_DIST = 0.65  # 车身边缘余量低于该值降速
     CROSSROADS_LINE_CRITICAL_DIST = 0.20  # 低于该值强制降到 3m/s
     CROSSROADS_LINE_BIAS_GAIN = 0.20  # 靠近禁压线时的转向回中增益
+    # ---- 十字路口起步变道 ----
+    # 用户要求：进入十字路口元素后立即换到相邻同向车道，避开本车道
+    # 前车/排队车辆，再保持匀速通过路口。规则写明「两条道均可」到达
+    # 检查点，所以换道后不需要再并回原车道。
+    # 只允许跨越虚线换道；目标点向原车道一侧内收，留足双黄线余量。
+    CROSSROADS_START_LANE_CHANGE = True
+    CROSSROADS_START_LANE_SIDE = "auto"   # auto / left / right
+    CROSSROADS_START_LANE_WIDTH_MIN = 2.5  # 目标车道最小宽度 m
+    CROSSROADS_START_LANE_RAMP = 22.0      # 横向过渡距离 m（越大越平缓）
+    CROSSROADS_START_LANE_INSET = 0.30     # 目标点向原车道一侧内收 m
+    CROSSROADS_START_LANE_MIN_SHIFT = 1.5  # 有效横向偏移下限 m
+    CROSSROADS_START_LANE_MAX_SHIFT = 8.0  # 有效横向偏移上限 m
+    CROSSROADS_START_LANE_CLEAR_AHEAD = 12.0  # 目标车道前方净空检查 m
+    CROSSROADS_START_LANE_CLEAR_REAR = 6.0    # 目标车道后方净空检查 m
 
     # ---- 无保护左转专项 ----
     # 200s；压线 20；碰撞 5×v；闯灯 5×v；红灯检测区车头距停止线 10m，
@@ -488,7 +536,10 @@ class Config:
     VERTICAL_PARK_LINE_CRITICAL_DIST = 0.20
     VERTICAL_PARK_LATERAL_TOL = 0.22      # 车位尺寸缺失时的横向容限 m
     VERTICAL_PARK_HEADING_TOL = 6.0       # 停车航向偏差容限 deg（垂直停正）
-    VERTICAL_PARK_SLOT_MARGIN = 0.03      # 车身必须完全在车位框线内的余量 m
+    VERTICAL_PARK_SLOT_MARGIN = 0.10      # 车身四角距车位白线的最小余量 m
+                                          # 0.03 太贴线，跟踪误差/白线线宽
+                                          # 会直接判成压线；留 10cm 更稳。
+    VERTICAL_PARK_ENTRY_OVERHANG = 0.05   # 允许车头在入口线外的量 m
     VERTICAL_PARK_SLOT_OCCUPIED_DIST = 1.5  # 判定车位被占的距离 m
     VERTICAL_PARK_REVERSE_SPEED = 0.45    # 倒车最高速度 m/s（1.62km/h）
     VERTICAL_PARK_REVERSE_MAX_KMH = 10.0  # 规则要求倒车速度 < 10km/h
@@ -522,6 +573,10 @@ class Config:
     VERTICAL_PARK_LANE_OFFSET = 0.20         # 泊车路径向车位一侧偏移，避开双实线
     VERTICAL_PARK_LEFT_LINE_WARN = 0.15      # 车角距双实线告警余量 m
     VERTICAL_PARK_LEFT_LINE_SLOW = 0.10      # 距双实线过近时倒车限速
+    VERTICAL_PARK_STAGE_REAR_MARGIN = 0.60   # 准备点车尾越过车位后沿的余量 m
+                                             # （先驶过车位再倒车）
+    VERTICAL_PARK_FRONT_LINE_WARN = 0.35     # 倒车时车头距双黄线降速/回正 m
+    VERTICAL_PARK_FRONT_LINE_STOP = 0.12     # 倒车时车头距双黄线刹停 m
     # 从 single_car_controller0.py 移植的垂直泊车路径规划/后轴跟踪参数
     VERTICAL_PARK_MAX_CURV = 0.36            # 规划路径最大曲率 1/m
     VERTICAL_PARK_MIN_CLEAR = 0.18           # 规划路径与邻车最小间隙 m
@@ -2333,6 +2388,8 @@ class SingleCarController:
         self.state = DriveState.CRUISE
         self.scene_kind = SceneKind.DRIVE
         self._static: SceneStaticData | None = None
+        # 十字路口/无保护左转：li.py 路口管线（init_scene 时创建）
+        self._li_intersection: LiIntersectionController | None = None
         self._stop_enter_used = 0.0     # 进入 STOP 态时的场景已用时间
         self._log_counter = 0
 
@@ -2436,9 +2493,14 @@ class SingleCarController:
 
         # 上下坡驻车状态
         self._hill_hold_start: float | None = None
+        self._hill_hold_pos: Vector3 | None = None
         self._hill_hold_time = 0.0
         self._hill_stop_distance = float("inf")
         self._hill_stopped = False
+        # 起步变道（仅当驻车点在相邻同向虚线车道时启用）
+        self._hill_lane_planned = False
+        self._hill_lane_offset: float | None = None
+        self._hill_lane_s0 = 0.0
 
         # 垂直车道泊车状态
         self._saw_vertical_park = False
@@ -2532,15 +2594,31 @@ class SingleCarController:
         self._right_log_t = -1e9
         self._lane_road_ids: dict[str, str] = {}
         self._cross_signal_state = None
+        # 进入路口前锁存的信号灯（防止接近停止线时切到别的方向的灯）
+        self._cross_signal_latch = None
         self._cross_red_stops = 0
         self._cross_red_stopped = False
         self._cross_red_violation = False
         self._cross_red_violation_speed = 0.0
+        # 闯红灯按「车头越过停止线瞬间」的灯态/车速判定：
+        # 记录越线快照，越线后灯态变化不再影响本次判定。
+        self._line_cross_light_id = ""
+        self._line_cross_state = None
+        self._line_cross_speed = 0.0
+        self._line_cross_time = -1.0
+        self._line_cross_head_gap = float("inf")
+        self._line_cross_recorded = False
         self._cross_stop_distance = float("inf")
         self._cross_head_gap = float("inf")
         self._cross_conflict = False
         self._cross_yielded = False
         self._cross_min_other_distance = float("inf")
+        # 十字路口起步变道：进入元素后只规划一次，锁存目标横向偏移
+        self._cross_start_lane_planned = False
+        self._cross_start_lane_offset: float | None = None
+        self._cross_start_lane_side = 0.0
+        self._cross_start_lane_s0 = 0.0
+        self._cross_start_lane_id = ""
         self._min_end_distance = float("inf")
         self._last_end_distance = float("inf")
         self._last_front_gap = float("inf")
@@ -2728,6 +2806,7 @@ class SingleCarController:
         self._reset_park()
         self._stop_line_front_dist = float("inf")
         self._reset_left_turn()
+        self._reset_line_crossing()
         start_point = (getattr(static.sub_scenes[0], "start_point", None)
                        if names else None)
         if start_point is not None:
@@ -2739,6 +2818,8 @@ class SingleCarController:
             self._merge_end_road_id = self._nearest_road_id(end_point)
 
         self._junctions = self._build_junctions(static)
+        # 十字路口/无保护左转交给 li.py 路口管线
+        self._li_intersection = LiIntersectionController(static)
 
         print(f"[init] 子场景: {names}")
         print(f"[init] 场景类别: {self.scene_kind.name}")
@@ -2879,6 +2960,17 @@ class SingleCarController:
                 and kind == SceneKind.PARK):
             return
         if kind != SceneKind.DRIVE:
+            if (kind in (
+                    SceneKind.CROSSROADS,
+                    SceneKind.PEDESTRIAN_RIGHT_TURN,
+                    SceneKind.UNPROTECTED_LEFT)
+                    and self.scene_kind != kind):
+                # 换路口元素：清掉上一个路口锁存的信号灯和越线快照
+                self._cross_signal_latch = None
+                self._reset_line_crossing()
+                if kind == SceneKind.CROSSROADS:
+                    # 连续场景里再次进入十字路口时重新规划起步变道
+                    self._reset_cross_start_lane()
             self.scene_kind = kind
             if kind == SceneKind.U_TURN:
                 self._saw_u_turn = True
@@ -3105,8 +3197,10 @@ class SingleCarController:
                          f"max|a|={self._max_abs_accel:.2f} "
                          f"maxv={self._max_speed * 3.6:.1f}km/h")
             elif self.state in (
-                    DriveState.CROSSROADS, DriveState.UNPROTECTED_LEFT,
-                    DriveState.PEDESTRIAN_RIGHT_TURN):
+                    DriveState.CROSSROADS, DriveState.UNPROTECTED_LEFT):
+                # 控制已交给 li.py 路口管线，详细状态见 [LI路口] 日志
+                extra = " | controlled_by=li_intersection"
+            elif self.state == DriveState.PEDESTRIAN_RIGHT_TURN:
                 sig = (self._cross_signal_state.name
                        if self._cross_signal_state is not None else "None")
                 extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
@@ -3238,9 +3332,11 @@ class SingleCarController:
             case DriveState.T_JUNCTION:
                 return self._control_t_junction(msg)
             case DriveState.CROSSROADS:
-                return self._control_crossroads(msg)
+                # 十字路口：改用 li.py 路口管线
+                return self._li_control(msg)
             case DriveState.UNPROTECTED_LEFT:
-                return self._control_left_turn(msg)
+                # 无保护左转：改用 li.py 路口管线
+                return self._li_control(msg)
             case DriveState.PEDESTRIAN_RIGHT_TURN:
                 return self._control_ped_right_turn(msg)
             case DriveState.VERTICAL_PARK:
@@ -3285,6 +3381,11 @@ class SingleCarController:
             else:
                 target = self.cfg.TARGET_SPEED
 
+        # 绿灯禁行：全场景匀速行驶，目标恒定 8m/s；只在出口阻塞、
+        # 需要停车让行时才按安全曲线减速（评分要求 |a|≤5 且速度平稳）。
+        if self.scene_kind == SceneKind.HOLD_GAP:
+            target = min(target, self.cfg.GREEN_CRUISE_SPEED)
+
         # 接近路口：先把速度压到路口限速，保证红灯时能停在 0-3m。
         if (0.0 < self._stop_line_front_dist
                 < self.cfg.INTERSECTION_SLOW_DIST):
@@ -3292,6 +3393,7 @@ class SingleCarController:
 
         # 绿灯禁行：还没决定驶入时，按「随时能在停止线前停住」的速度
         # 曲线接近路口，否则到停止线附近才发现出口阻塞，来不及停。
+        # 驶入点提前到 15m（该处曲线约 8m/s），正常通行时不会触发此支。
         if (self.scene_kind == SceneKind.HOLD_GAP
                 and not self._green_committed
                 and 0.0 < self._stop_line_front_dist < 40.0):
@@ -3318,6 +3420,11 @@ class SingleCarController:
         return target
 
     def _control_cruise(self, msg: SimCarMsg) -> VehicleControl:
+        # 绿灯禁行（规则 2.25）统一走匀速 + 禁压线控制器，即使场景名里
+        # 还带“直行/变道”也不改走其它分支。
+        if self.scene_kind == SceneKind.HOLD_GAP:
+            return self._control_green_hold_cruise(msg)
+
         # 车辆直线专项：按 12.25m/s 封顶、5m/s² 加减速的优化曲线行驶
         name = msg.scene_status.sub_scene_name or ""
         if (not name and self._static is not None
@@ -3373,6 +3480,41 @@ class SingleCarController:
             ego_pos(msg), ego_yaw_rad(msg), msg.main_vehicle.speed,
             msg.trajectory, self.cfg)
         return vc
+
+    def _control_green_hold_cruise(self, msg: SimCarMsg) -> VehicleControl:
+        """绿灯禁行（规则 2.25）匀速巡航。
+
+        优化点：
+        - 目标速度恒定 8m/s（GREEN_CRUISE_SPEED），只在出口阻塞/让行时
+          按安全曲线减速，避免“减速到 1.5m/s 再提速”的反复加减速；
+        - 目标速度上涨/下降速率分别限制为 1.2/2.5m/s²，配合实测加速度
+          保护，保证 |a|≤5 且车速平稳（匀速）；
+        - 复用禁压线安全层 + 远离线转向偏置，贴着双黄线行驶时会主动
+          回正，避免车身压到双黄线。
+        """
+        cfg = self.cfg
+        target = self._cruise_target_speed(msg)
+        traj = msg.trajectory
+        if traj and len(traj) >= 2:
+            _, _, _, cross, _ = closest_segment_projection(
+                traj, ego_pos(msg))
+            self._last_cross_track = cross
+        else:
+            self._last_cross_track = 0.0
+
+        # 预放开自适应踏板限幅：U 型弯的小初始值爬升太慢，会让速度环
+        # 出现“给油—收油”摆动；0.75/0.55 对应约 3.4m/s²，距 5 有裕量。
+        self._throttle_cap = max(self._throttle_cap, 0.75)
+        self._brake_cap = max(self._brake_cap, 0.55)
+
+        return self._control_speed_regulated(
+            msg,
+            target,
+            u_turn=False,
+            line_bias_gain=cfg.GREEN_LINE_BIAS_GAIN,
+            accel_limit=cfg.GREEN_ACCEL_RATE,
+            decel_limit=cfg.GREEN_DECEL_RATE,
+        )
 
     def _control_straight(self, msg: SimCarMsg) -> VehicleControl:
         """车辆直行（评分规则 2.1）：起点直行到终点。
@@ -3643,9 +3785,13 @@ class SingleCarController:
                 self._steer_f = 0.0
                 self._steer_cmd = 0.0
                 self._hill_hold_start = None
+                self._hill_hold_pos = None
                 self._hill_hold_time = 0.0
                 self._hill_stop_distance = float("inf")
                 self._hill_stopped = False
+                self._hill_lane_planned = False
+                self._hill_lane_offset = None
+                self._hill_lane_s0 = 0.0
                 self._vp_hold_start = None
                 self._vp_hold_time = 0.0
                 self._vp_stop_distance = float("inf")
@@ -3691,15 +3837,18 @@ class SingleCarController:
                 self._tj_min_other_distance = float("inf")
                 self._tj_min_junction_distance = float("inf")
                 self._cross_signal_state = None
+                self._cross_signal_latch = None
                 self._cross_red_stops = 0
                 self._cross_red_stopped = False
                 self._cross_red_violation = False
                 self._cross_red_violation_speed = 0.0
+                self._reset_line_crossing()
                 self._cross_stop_distance = float("inf")
                 self._cross_head_gap = float("inf")
                 self._cross_conflict = False
                 self._cross_yielded = False
                 self._cross_min_other_distance = float("inf")
+                self._reset_cross_start_lane()
                 self._left_red_detected = False
                 self._left_committed = False
                 self._reset_left_turn()
@@ -4691,11 +4840,83 @@ class SingleCarController:
             v_stop,
         )
 
+    def _hill_start_lane_override(self, msg: SimCarMsg, pos: Vector3,
+                                  yaw: float,
+                                  traj: list[Vector3]):
+        """驻车点在相邻同向虚线车道时，起步平滑变道过去。
+
+        规则示意图里上下坡驻车通常是单车道，此时不会触发；只有地图
+        确实存在相邻同向虚线车道、且驻车点落在该车道时才换道。
+        """
+        if not self._hill_lane_planned:
+            self._hill_lane_planned = True
+            self._plan_hill_start_lane(msg, pos, yaw, traj)
+        offset = self._hill_lane_offset
+        if offset is None or not traj or len(traj) < 3:
+            return None
+        ramp = max(6.0, self.cfg.HILL_PARK_LANE_RAMP)
+        cum = arc_lengths5(traj)
+        total = cum[-1]
+        start = self._hill_lane_s0 + ramp
+        if total - start < 1.0:
+            return None
+        return offset_trajectory_lateral(
+            traj, start, total, offset, ramp=ramp)
+
+    def _plan_hill_start_lane(self, msg: SimCarMsg, pos: Vector3,
+                              yaw: float, traj: list[Vector3]):
+        self._hill_lane_offset = None
+        ep = self._target_point(msg)
+        if ep is None:
+            return
+        base = self._nearest_lane5(pos, yaw)
+        if base is None:
+            return
+        lane, base_pts, _ = base
+        candidates = [
+            self._cross_start_lane_candidate(
+                msg, lane, base_pts, pos, yaw,
+                "left_lane_id", "left_border"),
+            self._cross_start_lane_candidate(
+                msg, lane, base_pts, pos, yaw,
+                "right_lane_id", "right_border"),
+        ]
+        best = None
+        best_d = float("inf")
+        for cand in candidates:
+            if cand is None:
+                continue
+            _target_lane, target_pts = cand
+            idx = closest_point_index(target_pts, ep)
+            d = distance_2d(ep, target_pts[idx])
+            if d < best_d:
+                best_d = d
+                best = (_target_lane, target_pts)
+        if best is None or best_d > 1.8:
+            print("[上下坡驻车变道] 驻车点不在相邻车道，保持原车道")
+            return
+        target_lane, target_pts = best
+        idx = closest_point_index(traj, pos)
+        target_off = self._offset_of5(target_pts, traj, idx)
+        if not (1.5 < abs(target_off) < 8.0):
+            return
+        inset = min(self.cfg.HILL_PARK_LANE_INSET,
+                    abs(target_off) * 0.3)
+        target_off -= math.copysign(inset, target_off)
+        cum = arc_lengths5(traj)
+        self._hill_lane_offset = target_off
+        self._hill_lane_s0 = cum[min(idx, len(cum) - 1)]
+        print(f"[上下坡驻车变道] 目标车道="
+              f"{getattr(target_lane, 'id', '') or '-'} "
+              f"横向偏移={target_off:+.2f}m "
+              f"过渡={self.cfg.HILL_PARK_LANE_RAMP:.0f}m")
+
     def _control_hill_park(self, msg: SimCarMsg) -> VehicleControl:
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
         self._update_longitudinal_state(msg)
         pos = ego_pos(msg)
+        yaw = ego_yaw_rad(msg)
         ep = self._target_point(msg)
         if ep is None:
             vc.throttle = 0.0
@@ -4706,68 +4927,150 @@ class SingleCarController:
         now = msg.scene_status.used_time
         self._last_end_distance = d
         self._min_end_distance = min(self._min_end_distance, d)
-        speed = msg.main_vehicle.speed
+        speed = abs(msg.main_vehicle.speed)
+        traj = msg.trajectory
+        override = self._hill_start_lane_override(
+            msg, pos, yaw, traj)
+        ref_traj = override or traj
 
-        # 到达驻车点且基本停稳：锁存刹车保持，平台检查 5s
-        if (d <= self.cfg.HILL_PARK_STOP_REACH + 0.05
-                and speed <= self.cfg.HILL_PARK_HOLD_SPEED):
-            if self._hill_hold_start is None:
-                self._hill_hold_start = now
-                self._hill_stop_distance = d
-            self._hill_hold_time = now - self._hill_hold_start
+        # 前方小车安全间距：中心间距低于 6m 时刹停，避免坡道上追尾
+        front_gap = float("inf")
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+        for ob in msg.obstacles:
+            if ob.type not in VEHICLE_TYPES:
+                continue
+            dx = float(ob.pos_x) - pos.x
+            dy = float(ob.pos_y) - pos.y
+            forward = dx * cos_y + dy * sin_y
+            lateral = abs(-dx * sin_y + dy * cos_y)
+            if forward <= 0.0 or forward > 40.0:
+                continue
+            if lateral > self.cfg.HILL_PARK_FRONT_LATERAL:
+                continue
+            front_gap = min(front_gap, math.hypot(dx, dy))
+        front_blocked = front_gap <= self.cfg.HILL_PARK_FRONT_MIN_GAP
+
+        # 已在驻车点：按位置锁存保持。坡道停车后速度传感器噪声常在
+        # 0.1~0.2m/s，不能再用瞬时速度反复打断 5s 保持。
+        if self._hill_hold_start is not None:
+            drift = (
+                distance_2d(pos, self._hill_hold_pos)
+                if self._hill_hold_pos is not None else 0.0
+            )
+            if drift <= self.cfg.HILL_PARK_HOLD_DRIFT:
+                self._hill_hold_time = now - self._hill_hold_start
+                self._hill_stopped = True
+                vc.throttle = 0.0
+                vc.brake = 1.0
+                vc.steering = 0.0
+                return vc
+            # 坡道溜车/漂移超过容差：重新接近驻车点
+            self._hill_hold_start = None
+            self._hill_hold_pos = None
+            self._hill_hold_time = 0.0
+            self._hill_stopped = False
+
+        # 到点停稳，或前方小车已压到安全间距而被迫停住，都开始计
+        # 5s 保持：位置误差交给评分，不能让车辆因为前车一直不满足
+        # 到达条件而卡到 200s 超时。
+        if (speed <= self.cfg.HILL_PARK_HOLD_SPEED
+                and (d <= self.cfg.HILL_PARK_STOP_REACH + 0.05
+                     or front_blocked)):
+            self._hill_hold_start = now
+            self._hill_hold_pos = Vector3(pos.x, pos.y, pos.z)
+            self._hill_stop_distance = d
+            self._hill_hold_time = 0.0
             self._hill_stopped = True
             vc.throttle = 0.0
             vc.brake = 1.0
             vc.steering = 0.0
             return vc
 
-        # 停车保持被破坏（坡道溜车/位置漂移），重新计 5s
-        if self._hill_hold_start is not None:
+        # 前方小车太近：先停住，不计入驻车保持
+        if front_blocked:
             self._hill_hold_start = None
+            self._hill_hold_pos = None
             self._hill_hold_time = 0.0
             self._hill_stopped = False
+            vc.throttle = 0.0
+            vc.brake = 1.0
+            vc.steering = steering_control(
+                pos, yaw, speed, ref_traj, self.cfg)
+            return vc
 
         raw_target = self._hill_park_target_speed(msg)
 
+        # 前方有车：按剩余安全间距限速，保证不碰撞
+        if math.isfinite(front_gap):
+            raw_target = min(
+                raw_target,
+                max(0.0, (front_gap
+                          - self.cfg.HILL_PARK_FRONT_MIN_GAP) * 0.8),
+            )
+
+        # 禁压线：最后一段也做降速保护，避免贴双黄线
+        if self._line_index is not None:
+            clearance, _, _ = self._line_index.nearest_with_point(
+                pos, self.cfg.LINE_INDEX_MAX_DIST)
+            body_margin = clearance - msg.main_vehicle.width * 0.5
+            self._last_line_clearance = clearance
+            self._last_body_margin = body_margin
+            self._min_line_clearance = min(
+                self._min_line_clearance, clearance)
+            self._min_body_margin = min(
+                self._min_body_margin, body_margin)
+            if body_margin < self.cfg.HILL_PARK_LINE_CRITICAL_DIST:
+                raw_target = 0.0
+            elif body_margin < self.cfg.HILL_PARK_LINE_WARN_DIST:
+                raw_target = min(raw_target, 3.0)
+
         # 最后 8m 改用直接制动，避免速度控制前馈在低速时仍给油门
         if d <= self.cfg.HILL_PARK_FINAL_DIST:
+            # 末段线性蠕行曲线：越接近目标越慢，避免最后 1~2m 还保持
+            # 2m/s 以上速度，制动滞后会冲过驻车点。
+            raw_target = min(
+                raw_target,
+                0.35 + 1.2 * max(
+                    d - self.cfg.HILL_PARK_STOP_REACH, 0.0),
+            )
             self._last_target_speed = raw_target
-            # 最终段也更新禁压线余量，便于报告压线风险
-            if self._line_index is not None:
-                clearance, _, _ = self._line_index.nearest_with_point(
-                    pos, self.cfg.LINE_INDEX_MAX_DIST
-                )
-                body_margin = (
-                    clearance - msg.main_vehicle.width * 0.5
-                )
-                self._last_line_clearance = clearance
-                self._last_body_margin = body_margin
-                self._min_line_clearance = min(
-                    self._min_line_clearance, clearance
-                )
-                self._min_body_margin = min(
-                    self._min_body_margin, body_margin
-                )
-            err = speed - raw_target
-            if err > 0.05:
+            # 按当前车速的制动距离提前触发最终制动，避免执行滞后冲过
+            # 驻车点；触发距离按约 4.0m/s² 估计（上限约 4.1~4.7m/s²）。
+            brake_dist = speed * speed / (2.0 * 4.0)
+            if d <= (self.cfg.HILL_PARK_STOP_REACH
+                     + max(0.08, brake_dist)):
                 vc.throttle = 0.0
-                vc.brake = clamp(
-                    0.15 + 0.35 * err,
-                    0.0,
-                    self.cfg.HILL_PARK_BRAKE_CAP,
-                )
-            elif raw_target > 0.05 and speed < raw_target - 0.05:
-                vc.throttle = clamp(
-                    0.10 + 0.20 * (raw_target - speed), 0.0, 0.25
-                )
-                vc.brake = 0.0
+                vc.brake = self.cfg.HILL_PARK_BRAKE_CAP
             else:
+                err = speed - raw_target
+                if err > 0.05:
+                    vc.throttle = 0.0
+                    vc.brake = clamp(
+                        0.15 + 0.35 * err,
+                        0.0,
+                        self.cfg.HILL_PARK_BRAKE_CAP,
+                    )
+                elif raw_target > 0.05 and speed < raw_target - 0.05:
+                    # 上坡需要足够油门克服重力；原来上限 0.25 在低速时
+                    # 容易停在目标点前，现在略微提高并保留加速度保护。
+                    vc.throttle = clamp(
+                        0.14 + 0.25 * (raw_target - speed), 0.10, 0.30
+                    )
+                    vc.brake = 0.0
+                else:
+                    vc.throttle = 0.0
+                    vc.brake = 0.0
+            # 加速度保护：实测 |a| 接近 5m/s² 才收油/松刹。这里不能
+            # 复用巡航的 3.2m/s² 阈值，否则最后一段会被提前松刹，
+            # 车辆反而冲过驻车点。
+            if (vc.throttle > 0.0
+                    and self._accel_f > 4.5):
                 vc.throttle = 0.0
+            if (vc.brake > 0.0
+                    and self._accel_f < -4.5):
                 vc.brake = 0.0
             vc.steering = steering_control(
-                pos, ego_yaw_rad(msg), speed,
-                msg.trajectory, self.cfg,
-            )
+                pos, yaw, speed, ref_traj, self.cfg)
             self._max_speed = max(self._max_speed, speed)
             self._max_abs_accel = max(
                 self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
@@ -4791,6 +5094,7 @@ class SingleCarController:
             line_critical=self.cfg.HILL_PARK_LINE_CRITICAL_DIST,
             line_bias_gain=self.cfg.HILL_PARK_LINE_BIAS_GAIN,
             decel_limit=self.cfg.HILL_PARK_DECEL,
+            trajectory_override=override,
         )
         over = max(
             0.0, msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh
@@ -7975,7 +8279,7 @@ class SingleCarController:
         forward_line = float("inf")
         if light is not None:
             nearest_pt = None
-            for p in self._stop_line_points_for_light(light):
+            for p in self._stop_line_points_for_light(light, pos, yaw):
                 d = math.hypot(p.x - pos.x, p.y - pos.y)
                 if d < d_line:
                     d_line = d
@@ -7995,16 +8299,20 @@ class SingleCarController:
                 <= self.cfg.PED_RIGHT_RED_DETECT_DIST):
             self._right_red_detected = True
 
-        # 已越过停止线：进入路口后不再按红灯停车，避免停在路口中间
-        if forward_line < -1.0:
+        # 闯红灯按“车头越过停止线瞬间”的灯态/车速判定
+        line_head_gap = (forward_line - half_len
+                         if math.isfinite(forward_line)
+                         else float("inf"))
+        if light is not None:
+            self._record_head_crossing(
+                light, signal_state, line_head_gap, speed,
+                msg.scene_status.used_time,
+            )
+        # 车头已越过停止线：进入路口后不再按红灯停车
+        if line_head_gap < 0.0:
             signal_red = False
-            if (signal_state == TrafficLightState.RED
-                    and speed > 1.0 and not self._right_committed):
-                self._cross_red_violation = True
-                self._cross_red_violation_speed = max(
-                    self._cross_red_violation_speed, speed
-                )
-        if forward_line < 0.5 or forward_junction <= 2.0:
+            self._right_committed = True
+        if forward_junction <= 2.0:
             self._right_committed = True
         if self._right_committed:
             signal_red = False
@@ -8950,196 +9258,22 @@ class SingleCarController:
         return vc
 
     def _control_left_turn(self, msg: SimCarMsg) -> VehicleControl:
-        """左转：先直行接近路口，看到左转方向绿灯亮时左转。
+        """无保护左转：旧实现已移除，统一走 li.py 路口管线。"""
+        return self._li_control(msg)
 
-        评分规则：红灯时车头进入停止线 10m 检测区后，必须停在距停止线
-        0-3m 处。
+    def _road_id_near(self, pos: Vector3, yaw: float | None = None) -> str:
+        """自车所在道路 ID：优先车道索引，缺失时按道路中心线几何匹配。
 
-        策略：
-          1. 左转红灯 → 停在停止线前 2m（0-3m），一直等到左转绿灯；
-             不能借直行绿灯左转，否则按违反信号 5×v 扣分；
-          2. 左转黄灯 → 距离足够就停，已经贴近停止线则通过；
-          3. 左转绿灯 + 直行红灯（受保护箭头）→ 直接左转；
-          4. 左转绿灯 + 直行绿灯（无保护）→ 让对向和横向车流，
-             等待车流超过 LEFT_TURN_MAX_WAIT 秒后强制起步完成左转；
-          5. 车头越过停止线后不再停车，沿左转路径完成转弯。
+        传入 yaw 时用带方向的最近车道匹配，避免在路口附近把横向/对向
+        道路的车道误判成自车道路，进而选错信号灯。
         """
-        cfg = self.cfg
-        used = msg.scene_status.used_time
-        self._update_longitudinal_state(msg)
-        self._left_turn_update_context(msg)
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = msg.main_vehicle.speed
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-
-        # 评分自检：最高速、|a|；以及到终点的最近距离
-        self._max_speed = max(self._max_speed, speed)
-        self._max_abs_accel = max(
-            self._max_abs_accel, abs(self._a_raw), abs(self._accel_f))
-        ep = self._target_point(msg)
-        if ep is not None:
-            d_end = distance_2d(pos, ep)
-            self._last_end_distance = d_end
-            self._min_end_distance = min(self._min_end_distance, d_end)
-        else:
-            self._last_end_distance = float("inf")
-
-        light = self._left_turn_light(msg)
-        verified_left = self._verified_left_state(light)
-        mode, _remain = self._left_turn_permission(light, verified_left)
-        self._left_turn_signal = mode
-        self._left_turn_waiting = False
-        d = self._stop_line_front_dist
-        if math.isfinite(d) and d <= 0.0:
-            if (not self._left_turn_committed and mode == "red"
-                    and speed > 1.0):
-                self._cross_red_violation = True
-                self._cross_red_violation_speed = max(
-                    self._cross_red_violation_speed, speed)
-            self._left_turn_committed = True
-        self._left_committed = self._left_turn_committed
-        # 红灯检测区：车头距停止线 10m 内进入
-        if (mode == "red" and math.isfinite(d)
-                and d <= cfg.UNPROTECTED_LEFT_RED_DETECT_DIST):
-            self._left_red_detected = True
-        # 推荐轨迹若只到停止线/直行，补一条真正左转的备用路径。
-        self._left_turn_plan_fallback(msg)
-
-        # 评分自检：与其他车辆/行人的最近距离
-        min_other = float("inf")
-        for ob in msg.obstacles:
-            if ob.type in VEHICLE_TYPES or ob.type == ObstacleType.PEDESTRIAN:
-                min_other = min(min_other, math.hypot(
-                    ob.pos_x - pos.x, ob.pos_y - pos.y))
-        self._cross_min_other_distance = min(
-            self._cross_min_other_distance, min_other)
-        if mode in ("protected", "permissive"):
-            self._cross_signal_state = TrafficLightState.GREEN
-        elif mode == "yellow":
-            self._cross_signal_state = TrafficLightState.YELLOW
-        elif mode == "red":
-            self._cross_signal_state = TrafficLightState.RED
-        else:
-            self._cross_signal_state = None
-
-        # 禁压线自检：只统计余量，不改变控制命令
-        if self._line_index is not None:
-            clearance, _qx, _qy = self._line_index.nearest_with_point(
-                pos, cfg.LINE_INDEX_MAX_DIST)
-            body_margin = clearance - msg.main_vehicle.width * 0.5
-            self._last_line_clearance = clearance
-            self._last_body_margin = body_margin
-            self._min_line_clearance = min(self._min_line_clearance,
-                                           clearance)
-            self._min_body_margin = min(self._min_body_margin, body_margin)
-
-        # 最后一道安全防线：即将碰撞时全力制动。
-        threat, ttc = predict_collision(msg, cfg, tight=True)
-        if threat is not None and ttc <= cfg.LEFT_TURN_EMERGENCY_TTC:
-            vc.throttle = 0.0
-            vc.brake = 1.0
-            vc.steering = self._left_turn_steer(msg)
-            return vc
-
-        # 停止线前：红灯按 0-3m 停车，无保护相位还要等对向/横向空隙。
-        # 但等待最多 LEFT_TURN_MAX_WAIT 秒——超时后强制起步完成左转，
-        # 避免场景信号一直红或车流不断导致车永远停在停止线前。
-        gap_ok = True
-        if (not self._left_turn_committed and not self._left_turn_forced
-                and math.isfinite(d)
-                and 0.0 < d < cfg.LEFT_TURN_LIGHT_RANGE):
-            must_wait = False
-            if mode == "red":
-                # 规则：红灯时车头距停止线 10m 进入检测区，必须停在
-                # 距停止线 0-3m 处（_lt_wait_light 的目标是 2m）。
-                must_wait = True
-            elif mode == "yellow":
-                must_wait = d > cfg.LEFT_TURN_YELLOW_STOP_DIST
-            # 绿灯不再等下一个周期/左转箭头；无保护相位只按车流让行。
-            if not must_wait and mode != "protected":
-                gap_ok = self._left_turn_gap_ok(msg)
-                must_wait = not gap_ok
-                if must_wait:
-                    self._cross_yielded = True
-            if must_wait:
-                # 只有「左转绿灯但车流不断」才会等超时后强制走；左转红灯
-                # 必须一直等，不能闯红灯。等超时从真正停到 0-3m 时开始算。
-                near_stop = (d <= 6.0 and abs(speed) < 0.20)
-                if mode == "permissive" and near_stop:
-                    if self._left_turn_wait_since is None:
-                        self._left_turn_wait_since = used
-                    if (used - self._left_turn_wait_since
-                            >= cfg.LEFT_TURN_MAX_WAIT):
-                        self._left_turn_forced = True
-                        print(f"[left] 左转绿灯下等待车流超过 "
-                              f"{cfg.LEFT_TURN_MAX_WAIT:.0f}s，"
-                              f"强制起步完成左转")
-                        must_wait = False
-                else:
-                    self._left_turn_wait_since = None
-            else:
-                self._left_turn_wait_since = None
-            self._log_left_turn(msg, pos, light, d,
-                                mode == "red", not gap_ok)
-            # 信号周期性：离开红灯/让行等待后允许重新计数停车事件
-            if not must_wait or mode != "red":
-                self._cross_red_stopped = False
-            if must_wait:
-                self._left_turn_waiting = True
-                vc_wait = self._lt_wait_light(msg)
-                # 距路口 35m 内限速 6m/s，保证 10m 检测区出现红灯时
-                # 还能在停止线前 0-3m 停住，绝不抢红灯越线。
-                if (d < 35.0 and speed > cfg.LEFT_TURN_APPROACH_SPEED):
-                    vc_wait.throttle = 0.0
-                    vc_wait.brake = max(
-                        vc_wait.brake,
-                        min(1.0, (speed - cfg.LEFT_TURN_APPROACH_SPEED) * 0.5))
-                # 用左转专用轨迹跟踪替换通用转向，避免低速摆头。
-                vc_wait.steering = self._left_turn_steer(msg)
-                # 红灯停车位置自检：记录停稳时车头距停止线距离
-                if (mode == "red" and abs(speed) < 0.20
-                        and math.isfinite(d) and d <= 4.0):
-                    self._cross_head_gap = max(0.0, d)
-                    if not self._cross_red_stopped:
-                        self._cross_red_stopped = True
-                        self._cross_red_stops += 1
-                return self._left_turn_limit(vc_wait, abs(speed))
-        else:
-            self._log_left_turn(msg, pos, light, d,
-                                mode == "red", not gap_ok)
-
-        # 可以通行：轨迹跟踪 + 路口限速 + 同向前车跟车限速。
-        target = min(self._cruise_target_speed(msg),
-                     cfg.LEFT_TURN_INTERSECTION_SPEED)
-        if math.isfinite(d) and d < 35.0:
-            target = min(target, cfg.LEFT_TURN_APPROACH_SPEED)
-        if self._left_turn_path is not None:
-            # 备用左转路径的曲率不一定体现在推荐轨迹里，过弯统一限速。
-            target = min(target, cfg.LEFT_TURN_FALLBACK_SPEED)
-        front = find_front_vehicle(msg, pos, yaw, cfg)
-        if front is not None:
-            head = -math.radians(front.ori_z)
-            if math.cos(norm_angle(head - yaw)) > 0.5:
-                gap = math.hypot(front.pos_x - pos.x, front.pos_y - pos.y)
-                if gap < cfg.LEFT_TURN_FOLLOW_DIST:
-                    target = min(
-                        target,
-                        max(0.0, front_speed_scalar(front)
-                            + 0.5 * (gap - cfg.FOLLOW_GAP)))
-
-        if target < 0.2 and speed < 0.5:
-            vc.throttle = 0.0
-            vc.brake = 1.0
-        else:
-            vc.throttle, vc.brake = self._left_turn_drive(speed, target)
-        vc.steering = self._left_turn_steer(msg)
-        return self._left_turn_limit(vc, abs(speed))
-
-    # ---------- 十字路口/无保护左转专项控制 ----------
-    def _road_id_near(self, pos: Vector3) -> str:
-        """自车所在道路 ID：优先车道索引，缺失时按道路中心线几何匹配。"""
+        if yaw is not None:
+            lane = self._nearest_lane5(pos, yaw)
+            if lane is not None:
+                lane_id = getattr(lane[0], "id", "") or ""
+                road = self._lane_road_ids.get(lane_id, "")
+                if road:
+                    return road
         ego_lane = self._nearest_lane_id(pos)
         road = self._lane_road_ids.get(ego_lane or "", "")
         if road:
@@ -9162,322 +9296,384 @@ class SingleCarController:
         return best
 
     def _select_signal(self, msg: SimCarMsg, pos: Vector3, yaw: float):
-        """选择自车道路对应的交通信号灯。
+        """选择自车道路对应的交通信号灯；进入路口前锁存同一个灯。
 
-        先按 road_id 精确匹配（近侧灯允许略在车后），只有匹配不到时
-        才退回“前方最近的灯”。这样不会因为选了横向道路的灯而一直
-        等红灯、停在路口不左转。
+        之前每帧都按“前方最近的灯”重选，接近停止线时本车道的灯一
+        落到车后就会被横向道路/对向的灯顶替，表现为 d_line 来回跳、
+        行进中红灯忽然变成绿灯，车辆因此闯红灯。现在第一次选中后
+        一直沿用，直到完全越过它的停止线。
         """
-        ego_road = self._road_id_near(pos)
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        matched = []
-        ahead = []
+        cfg = self.cfg
+        ego_road = self._road_id_near(pos, yaw)
+
+        def find_light(light):
+            """按对象/ID 在当前帧的灯列表里找到同一个灯。"""
+            if light is None:
+                return None
+            lid = getattr(light, "id", None)
+            for group in msg.traffic_light_groups:
+                for other in group.traffic_lights:
+                    if other is light:
+                        return other
+                    if (lid is not None
+                            and getattr(other, "id", None) == lid):
+                        return other
+            return None
+
+        # 1) 沿用锁存灯：只要它还在灯列表里，且自车还没完全越过它的
+        #    停止线，就不再重新选择。完全越过（12m）后才允许为下一个
+        #    路口重新选灯。
+        latched = find_light(self._cross_signal_latch)
+        if latched is not None:
+            fwd_line = self._light_stop_line_forward(latched, pos, yaw)
+            if fwd_line > -12.0:
+                self._cross_signal_latch = latched
+                return latched
+            self._cross_signal_latch = None
+
+        # 2) 重新选择：按“前方最近的停止线”选灯，而不是按灯杆位置
+        #    或道路 id 优先。同一条路可能有多盏灯，远处那盏会把近侧
+        #    停止线的红灯顶掉（实测开局锁到了 64m 外的灯，车辆经过
+        #    25m 处红灯时以为远处灯是绿灯，被按闯红灯 5*v 扣分）。
+        chosen = None
+        best_score = None
         for group in msg.traffic_light_groups:
             for light in group.traffic_lights:
-                dx = light.position.x - pos.x
-                dy = light.position.y - pos.y
-                forward = dx * cos_y + dy * sin_y
-                dist = math.hypot(dx, dy)
-                if ego_road and getattr(light, "road_id", "") == ego_road:
-                    # 本车道路的灯：允许近侧灯在车后约 6m 内。
-                    # 远处的本车灯也要放进 ahead，保证提前预瞄红灯。
-                    if dist <= 30.0 and forward > -6.0:
-                        matched.append((abs(forward) + 0.2 * dist, light))
-                        continue
-                if 0.0 < forward <= self.cfg.CROSSROADS_SIGNAL_AHEAD:
-                    ahead.append((forward, light))
-        if matched:
-            return min(matched, key=lambda item: item[0])[1]
-        if ahead:
-            return min(ahead, key=lambda item: item[0])[1]
-        return None
+                metrics = self._light_stop_line_metrics(light, pos, yaw)
+                if metrics is None:
+                    continue
+                _dist, forward, lateral = metrics
+                if forward < -1.0:
+                    continue
+                if forward > cfg.CROSSROADS_SIGNAL_AHEAD:
+                    continue
+                # 横向过大的停止线属于横向道路，不能当成自车停止线
+                if abs(lateral) > 8.0:
+                    continue
+                own_road = bool(
+                    ego_road and getattr(light, "road_id", "") == ego_road)
+                # 以停止线距离为主；本道路的灯只在 3m 以内略微优先，
+                # 不能压过明显更近的停止线（远处同道路的灯会把近侧
+                # 红灯顶掉）。
+                score = forward - (3.0 if own_road else 0.0)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    chosen = light
+        self._cross_signal_latch = chosen
+        return chosen
 
-    def _stop_line_points_for_light(self, light):
-        if self._static is not None:
-            for road in self._static.roads:
-                if getattr(road, "id", "") == getattr(light, "road_id", ""):
-                    pts = getattr(road, "stop_line", []) or []
-                    if pts:
-                        return pts
-        pts = []
-        if self._static is not None:
-            for road in self._static.roads:
-                pts.extend(getattr(road, "stop_line", []) or [])
-        return pts
+    def _light_stop_line_metrics(self, light, pos: Vector3,
+                                 yaw: float):
+        """信号灯对应停止线最近点的 ``(距离, 纵向, 横向)``。
+
+        纵向 > 0 表示停止线在车前；横向的绝对值用于排除横向道路的
+        停止线。找不到停止线时返回 None。
+        """
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+        best = None
+        for p in self._stop_line_points_for_light(light, pos, yaw):
+            dx = p.x - pos.x
+            dy = p.y - pos.y
+            d = math.hypot(dx, dy)
+            if best is None or d < best[0]:
+                best = (d, dx * cos_y + dy * sin_y,
+                        -dx * sin_y + dy * cos_y)
+        return best
+
+    def _light_stop_line_forward(self, light, pos: Vector3,
+                                 yaw: float) -> float:
+        """信号灯对应停止线相对自车的纵向距离（负值表示已在车后）。"""
+        metrics = self._light_stop_line_metrics(light, pos, yaw)
+        if metrics is None:
+            return float("inf")
+        return metrics[1]
+
+    def _stop_line_points_for_light(self, light, pos: Vector3 | None = None,
+                                    yaw: float | None = None):
+        """信号灯对应的停止线点。
+
+        优先取灯所属道路的停止线；road_id 对不上时，只退回自车所在
+        道路的停止线，最后才取“前方最近的停止线点”。不能像以前那样
+        把全图停止线混在一起返回，否则选错灯时 d_line 会跳到别的路口。
+        """
+        if self._static is None:
+            return []
+        for road in self._static.roads:
+            if getattr(road, "id", "") == getattr(light, "road_id", ""):
+                pts = getattr(road, "stop_line", []) or []
+                if pts:
+                    return pts
+        if pos is not None:
+            road_id = self._road_id_near(pos, yaw)
+            if road_id:
+                for road in self._static.roads:
+                    if getattr(road, "id", "") == road_id:
+                        pts = getattr(road, "stop_line", []) or []
+                        if pts:
+                            return pts
+            # 最后兜底：只取自车前方、横向范围内的最近一点，避免把
+            # 路口其它方向的停止线混进来。
+            if yaw is not None:
+                cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+                best_pt = None
+                best_fwd = float("inf")
+                for road in self._static.roads:
+                    for p in getattr(road, "stop_line", []) or []:
+                        dx = p.x - pos.x
+                        dy = p.y - pos.y
+                        fwd = dx * cos_y + dy * sin_y
+                        lateral = abs(-dx * sin_y + dy * cos_y)
+                        if fwd < -2.0 or lateral > 12.0:
+                            continue
+                        if fwd < best_fwd:
+                            best_fwd = fwd
+                            best_pt = p
+                if best_pt is not None:
+                    return [best_pt]
+        return []
+
+    # ---------- 闯红灯判定（车头越线瞬间快照） ----------
+    def _reset_line_crossing(self):
+        """复位车头越线快照（场景重开/切换路口元素时调用）。"""
+        self._line_cross_light_id = ""
+        self._line_cross_state = None
+        self._line_cross_speed = 0.0
+        self._line_cross_time = -1.0
+        self._line_cross_head_gap = float("inf")
+        self._line_cross_recorded = False
+
+    def _record_head_crossing(self, light, state, head_gap: float,
+                              speed: float, used_time: float):
+        """记录车头越过停止线瞬间的灯态和车速，并判定闯红灯。
+
+        评分只看“车头越过停止线那一刻”的灯态和车速：越线后灯再变
+        红不算闯红灯；越线瞬间是红灯，则按该瞬间车速 5*v 扣分。
+        ``head_gap`` 为车头到停止线的纵向距离，正值表示尚未越线。
+        """
+        if self._cross_red_violation:
+            # 已经判定过闯红灯：保留越线瞬间快照，避免被后面路口的
+            # 绿灯越线覆盖，报告里的灯态/车速始终对应违规那一次。
+            return
+        light_id = getattr(light, "id", "") or ""
+        if light_id != self._line_cross_light_id:
+            self._line_cross_light_id = light_id
+            self._line_cross_recorded = False
+        if not math.isfinite(head_gap):
+            return
+        if head_gap > 3.0:
+            # 又回到停止线前较远处：允许下一次越线重新记录
+            self._line_cross_recorded = False
+            return
+        if self._line_cross_recorded or head_gap > 0.05:
+            return
+        # 本帧车头越过停止线：锁存瞬时灯态/车速（只记一次）
+        self._line_cross_recorded = True
+        self._line_cross_state = state
+        self._line_cross_speed = abs(float(speed))
+        self._line_cross_time = used_time
+        self._line_cross_head_gap = head_gap
+        if (state == TrafficLightState.RED
+                and self._line_cross_speed > 0.05):
+            self._cross_red_violation = True
+            self._cross_red_violation_speed = self._line_cross_speed
+            print(f"[红灯判定] 车头越线瞬间为红灯 "
+                  f"v={self._line_cross_speed:.2f}m/s，"
+                  f"预计扣 {5.0 * self._line_cross_speed:.1f} 分")
+
+    # ---------- 十字路口起步变道 ----------
+    def _reset_cross_start_lane(self):
+        """复位起步变道状态（场景重开时调用）。"""
+        self._cross_start_lane_planned = False
+        self._cross_start_lane_offset = None
+        self._cross_start_lane_side = 0.0
+        self._cross_start_lane_s0 = 0.0
+        self._cross_start_lane_id = ""
+
+    def _cross_start_lane_clear(self, msg: SimCarMsg,
+                                lane_pts: list[Vector3], width: float,
+                                pos: Vector3, yaw: float) -> bool:
+        """目标车道起步段是否有车：有车就不变道，避免碰撞扣分。"""
+        cfg = self.cfg
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+        half = width * 0.5
+        ego_id = getattr(msg.main_vehicle, "id", None)
+        for ob in msg.obstacles:
+            if ob.type not in VEHICLE_TYPES:
+                continue
+            if ego_id is not None and getattr(ob, "id", None) == ego_id:
+                continue
+            dx = float(ob.pos_x) - pos.x
+            dy = float(ob.pos_y) - pos.y
+            forward = dx * cos_y + dy * sin_y
+            if (forward < -cfg.CROSSROADS_START_LANE_CLEAR_REAR
+                    or forward > cfg.CROSSROADS_START_LANE_CLEAR_AHEAD):
+                continue
+            idx = closest_point_index(
+                lane_pts, Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
+            lat = math.hypot(
+                float(ob.pos_x) - lane_pts[idx].x,
+                float(ob.pos_y) - lane_pts[idx].y,
+            )
+            ob_half = max(
+                0.8, float(getattr(ob, "width", 0.0) or 1.8) * 0.5)
+            if lat < half + ob_half + 0.3:
+                return False
+        return True
+
+    def _cross_start_lane_candidate(self, msg: SimCarMsg, lane,
+                                    base_pts: list[Vector3], pos: Vector3,
+                                    yaw: float, lane_attr: str,
+                                    border_attr: str):
+        """检查 ``lane_attr`` 方向的相邻同向车道是否可换。
+
+        返回 ``(target_lane, target_pts)`` 或 None。只允许跨虚线换道，
+        实线/边线/双黄线一侧不允许；对向车道（路径方向相反）排除。
+        """
+        cfg = self.cfg
+        lid = getattr(lane, lane_attr, "") or ""
+        item = self._lane_by_id.get(lid)
+        if item is None:
+            return None
+        border = getattr(lane, border_attr, None)
+        if self._cx_border_type(border) != LineType.DASH_LINE.value:
+            return None
+        target_lane, target_pts, _ = item
+        if len(target_pts) < 2:
+            return None
+        width = float(getattr(target_lane, "width", 0.0) or 0.0)
+        if width < cfg.CROSSROADS_START_LANE_WIDTH_MIN:
+            return None
+        bi = closest_point_index(base_pts, pos)
+        bx, by = self._path_tangent5(base_pts, bi)
+        ti = closest_point_index(target_pts, pos)
+        tx, ty = self._path_tangent5(target_pts, ti)
+        if tx * bx + ty * by < 0.5:      # 对向车道不换
+            return None
+        if not self._cross_start_lane_clear(
+                msg, target_pts, width, pos, yaw):
+            print(f"[十字路口起步变道] 目标车道 {lid} 起步段有车，"
+                  f"保持原车道")
+            return None
+        return target_lane, target_pts
+
+    def _plan_cross_start_lane(self, msg: SimCarMsg, pos: Vector3,
+                               yaw: float, traj: list[Vector3]):
+        """进入十字路口元素时规划一次起步变道，锁存目标横向偏移。
+
+        规则允许两条道到达检查点，因此换道后直接沿新车道行驶，不再
+        并回原车道；整个变道只发生在虚线相邻的同向车道之间。
+        """
+        cfg = self.cfg
+        self._cross_start_lane_offset = None
+        self._cross_start_lane_side = 0.0
+        self._cross_start_lane_id = ""
+        base = self._nearest_lane5(pos, yaw)
+        if base is None:
+            print("[十字路口起步变道] 未匹配到本车道，保持原轨迹")
+            return
+        lane, base_pts, _ = base
+        left = self._cross_start_lane_candidate(
+            msg, lane, base_pts, pos, yaw,
+            "left_lane_id", "left_border",
+        )
+        right = self._cross_start_lane_candidate(
+            msg, lane, base_pts, pos, yaw,
+            "right_lane_id", "right_border",
+        )
+        side = str(cfg.CROSSROADS_START_LANE_SIDE).lower()
+        chosen = None
+        if side == "left":
+            chosen = left
+        elif side == "right":
+            chosen = right
+        else:
+            # auto：优先远离双黄线。某侧目标车道的外边界是中线（双黄
+            # 线）时改走另一侧；两侧条件相同时优先左侧（超车侧）。
+            def outer_yellow(cand, attr):
+                if cand is None:
+                    return False
+                return (
+                    self._cx_border_type(getattr(cand[0], attr, None))
+                    == LineType.MIDDLE_LINE.value
+                )
+
+            left_yellow = outer_yellow(left, "left_border")
+            right_yellow = outer_yellow(right, "right_border")
+            if left is not None and right is not None:
+                # 两侧都可用时优先远离双黄线；条件相同时走左侧（超车
+                # 侧，且与赛题示意图里相邻同向车道的位置一致）。
+                if left_yellow and not right_yellow:
+                    chosen = right
+                else:
+                    chosen = left
+            elif left is not None:
+                chosen = left
+            else:
+                chosen = right
+        if chosen is None:
+            print("[十字路口起步变道] 无可用相邻同向车道，保持原车道")
+            return
+        target_lane, target_pts = chosen
+        idx = closest_point_index(traj, pos)
+        target_off = self._offset_of5(target_pts, traj, idx)
+        if abs(target_off) < cfg.CROSSROADS_START_LANE_MIN_SHIFT:
+            print(f"[十字路口起步变道] 横向偏移过小 "
+                  f"{target_off:+.2f}m，保持原车道")
+            return
+        if abs(target_off) > cfg.CROSSROADS_START_LANE_MAX_SHIFT:
+            print(f"[十字路口起步变道] 横向偏移过大 "
+                  f"{target_off:+.2f}m，保持原车道")
+            return
+        # 向原车道一侧内收，避免贴着新车道外侧的双黄线/边线行驶
+        inset = min(cfg.CROSSROADS_START_LANE_INSET,
+                    abs(target_off) * 0.3)
+        target_off -= math.copysign(inset, target_off)
+        cum = arc_lengths5(traj)
+        ego_s = cum[min(idx, len(cum) - 1)]
+        self._cross_start_lane_offset = target_off
+        self._cross_start_lane_side = math.copysign(1.0, target_off)
+        self._cross_start_lane_s0 = ego_s
+        self._cross_start_lane_id = getattr(target_lane, "id", "") or ""
+        print(f"[十字路口起步变道] 目标车道={self._cross_start_lane_id} "
+              f"横向偏移={target_off:+.2f}m 起点弧长={ego_s:.1f}m "
+              f"过渡={cfg.CROSSROADS_START_LANE_RAMP:.0f}m")
+
+    def _cross_start_lane_override(self, msg: SimCarMsg, pos: Vector3,
+                                   traj: list[Vector3]):
+        """按锁存的起步变道偏移生成参考轨迹；不需要变道时返回 None。"""
+        cfg = self.cfg
+        if not cfg.CROSSROADS_START_LANE_CHANGE:
+            return None
+        if not traj or len(traj) < 3:
+            return None
+        if not self._cross_start_lane_planned:
+            self._cross_start_lane_planned = True
+            self._plan_cross_start_lane(
+                msg, pos, ego_yaw_rad(msg), traj)
+        offset = self._cross_start_lane_offset
+        if offset is None:
+            return None
+        ramp = max(6.0, cfg.CROSSROADS_START_LANE_RAMP)
+        cum = arc_lengths5(traj)
+        total = cum[-1]
+        start = self._cross_start_lane_s0 + ramp
+        if total - start < 1.0:
+            return None
+        return offset_trajectory_lateral(
+            traj, start, total, offset, ramp=ramp)
+
+    def _li_control(self, msg: SimCarMsg) -> VehicleControl:
+        """十字路口 / 无保护左转：交给 li.py 路口管线。"""
+        if self._li_intersection is None:
+            # init_scene 之前不应走到这里；兜底保持原巡航
+            return self._control_cruise(msg)
+        return self._li_intersection.step(msg)
 
     def _control_crossroads(self, msg: SimCarMsg,
                             left_turn: bool = False) -> VehicleControl:
-        """十字路口/无保护左转共用控制。
+        """十字路口：旧实现已移除，统一走 li.py 路口管线。"""
+        return self._li_control(msg)
 
-        ``left_turn=True``：直行圆灯或左转箭头绿灯可通行，对向车辆
-        和行人让行，红灯检测区 10m，停车位置按 0-3m 校验。
-        """
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-        self._update_longitudinal_state(msg)
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = msg.main_vehicle.speed
-
-        ep = self._target_point(msg)
-        if ep is not None:
-            d_end = distance_2d(pos, ep)
-            self._last_end_distance = d_end
-            self._min_end_distance = min(self._min_end_distance, d_end)
-        else:
-            self._last_end_distance = float("inf")
-
-        light = self._select_signal(msg, pos, yaw)
-        self._cross_signal_state = None
-
-        d_line = float("inf")
-        forward_line = float("inf")
-        if light is not None:
-            nearest_pt = None
-            for p in self._stop_line_points_for_light(light):
-                d = math.hypot(p.x - pos.x, p.y - pos.y)
-                if d < d_line:
-                    d_line = d
-                    nearest_pt = p
-            if nearest_pt is not None:
-                forward_line = (
-                    (nearest_pt.x - pos.x) * math.cos(yaw)
-                    + (nearest_pt.y - pos.y) * math.sin(yaw)
-                )
-        self._cross_stop_distance = d_line
-
-        signal_red = False
-        if light is not None:
-            if left_turn:
-                # 无保护左转：直行圆灯绿灯（许可左转）或左转箭头绿灯
-                # （保护左转）均可通行；两者都为红才必须停车。
-                straight = light.straight_state
-                left = light.left_state
-                if (straight == TrafficLightState.GREEN
-                        or left == TrafficLightState.GREEN):
-                    self._cross_signal_state = TrafficLightState.GREEN
-                elif (straight == TrafficLightState.YELLOW
-                      or left == TrafficLightState.YELLOW):
-                    self._cross_signal_state = TrafficLightState.YELLOW
-                    signal_red = (
-                        d_line > self.cfg.CROSSROADS_YELLOW_STOP_DIST
-                    )
-                else:
-                    self._cross_signal_state = TrafficLightState.RED
-                    signal_red = True
-            else:
-                state = light.straight_state
-                self._cross_signal_state = state
-                if state == TrafficLightState.RED:
-                    signal_red = True
-                elif (state == TrafficLightState.YELLOW
-                      and d_line > self.cfg.CROSSROADS_YELLOW_STOP_DIST):
-                    signal_red = True
-        # 红灯检测区：车头距停止线 10m 内进入，需记录停车位置是否 0-3m
-        if (light is not None
-                and self._cross_signal_state == TrafficLightState.RED):
-            head_gap = d_line - msg.main_vehicle.length * 0.5
-            if (left_turn
-                    and head_gap
-                    <= self.cfg.UNPROTECTED_LEFT_RED_DETECT_DIST):
-                self._left_red_detected = True
-        # 已越过停止线则不再红灯停车，避免停在路口中间
-        if forward_line < -1.0:
-            signal_red = False
-            if (self._cross_signal_state == TrafficLightState.RED
-                    and speed > 1.0):
-                self._cross_red_violation = True
-                self._cross_red_violation_speed = max(
-                    self._cross_red_violation_speed, speed
-                )
-
-        # 绿灯/进入路口时检查冲突车辆/行人
-        junction = self._nearest_junction(pos)
-        conflict = False
-        v_conflict = self.cfg.CROSSROADS_SPEED
-        if junction is not None:
-            forward_junction = (
-                (junction.x - pos.x) * math.cos(yaw)
-                + (junction.y - pos.y) * math.sin(yaw)
-            )
-            # 进入路口判定：越过停止线或已到路口中心附近
-            if left_turn and (
-                    forward_line < 0.5 or forward_junction <= 2.0):
-                self._left_committed = True
-            # 左转红灯时优先完成停止线停车，不再让行路口内车辆，
-            # 避免停在距停止线 3m 之外被扣分；十字路口保持原逻辑。
-            if ((not left_turn or not signal_red)
-                    and forward_junction > -self.cfg.CROSSROADS_YIELD_DIST):
-                if left_turn:
-                    conflict, min_other = self._left_turn_conflict(
-                        msg, pos, yaw, junction,
-                    )
-                else:
-                    conflict, min_other = self._tj_conflict_vehicle(
-                        msg, pos, yaw, junction, require_moving=True,
-                    )
-                self._cross_min_other_distance = min(
-                    self._cross_min_other_distance, min_other
-                )
-                self._cross_conflict = conflict
-                if left_turn:
-                    self._log_left_turn(
-                        msg, pos, light, d_line, signal_red, conflict,
-                    )
-                if conflict:
-                    self._cross_yielded = True
-                    must_stop = False
-                    # 车辆冲突（含左转/十字路口）按路口让行点减速
-                    if (forward_junction
-                            > self.cfg.CROSSROADS_YIELD_DIST):
-                        v_veh = math.sqrt(max(
-                            0.0,
-                            2.0 * self.cfg.CROSSROADS_SIGNAL_DECEL
-                            * (forward_junction
-                               - self.cfg.CROSSROADS_YIELD_DIST),
-                        ))
-                    else:
-                        v_veh = 0.0
-                    v_conflict = min(v_conflict, v_veh)
-                    if (forward_junction
-                            <= self.cfg.CROSSROADS_YIELD_DIST + 0.5):
-                        must_stop = True
-                    if must_stop:
-                        self._last_target_speed = 0.0
-                        self._max_speed = max(self._max_speed, speed)
-                        self._max_abs_accel = max(
-                            self._max_abs_accel,
-                            abs(self._a_raw),
-                            abs(self._accel_f),
-                        )
-                        vc.throttle = 0.0
-                        vc.brake = self.cfg.CROSSROADS_YIELD_BRAKE
-                        vc.steering = steering_control(
-                            pos, yaw, speed, msg.trajectory, self.cfg,
-                        )
-                        return vc
-
-        # 红灯停车：车中心停在停止线前 (车长/2 + 1m)，车头距线约1m
-        if left_turn:
-            self._log_left_turn(
-                msg, pos, light, d_line, signal_red, conflict,
-            )
-        v_signal = self.cfg.CROSSROADS_SPEED
-        stop_center = (
-            msg.main_vehicle.length * 0.5 + self.cfg.CROSSROADS_STOP_GAP
-        )
-        if signal_red:
-            if d_line > stop_center:
-                v_signal = math.sqrt(max(
-                    0.0,
-                    2.0 * self.cfg.CROSSROADS_SIGNAL_DECEL
-                    * (d_line - stop_center),
-                ))
-            else:
-                v_signal = 0.0
-            if d_line < self.cfg.CROSSROADS_RED_APPROACH_DIST:
-                v_signal = min(
-                    v_signal, self.cfg.CROSSROADS_RED_APPROACH_SPEED
-                )
-            if d_line <= stop_center + 0.3:
-                if not self._cross_red_stopped:
-                    self._cross_red_stopped = True
-                    self._cross_red_stops += 1
-                    self._cross_head_gap = (
-                        d_line - msg.main_vehicle.length * 0.5
-                    )
-                if speed <= 0.1:
-                    self._cross_head_gap = (
-                        d_line - msg.main_vehicle.length * 0.5
-                    )
-                self._last_target_speed = 0.0
-                self._max_speed = max(self._max_speed, speed)
-                self._max_abs_accel = max(
-                    self._max_abs_accel,
-                    abs(self._a_raw),
-                    abs(self._accel_f),
-                )
-                vc.throttle = 0.0
-                vc.brake = self.cfg.CROSSROADS_YIELD_BRAKE
-                vc.steering = steering_control(
-                    pos, yaw, speed, msg.trajectory, self.cfg,
-                )
-                return vc
-        else:
-            self._cross_red_stopped = False
-
-        # 同向前车跟车
-        v_front = self.cfg.TARGET_SPEED
-        front_info = self._find_overtake_front(msg, pos, yaw)
-        if front_info is not None:
-            front, forward, _ = front_info
-            front_v = front_speed_scalar(front)
-            if forward < self.cfg.OVERTAKE_SAFE_GAP:
-                v_front = max(
-                    0.0,
-                    front_v
-                    + max(0.0, forward - self.cfg.OVERTAKE_MIN_GAP) * 0.5,
-                )
-
-        # 弯道限速
-        traj = msg.trajectory
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.CROSSROADS_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.CROSSROADS_CURVE_LOOKAHEAD,
-                max(speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.CROSSROADS_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.CROSSROADS_SPEED
-
-        v_end = self.cfg.CROSSROADS_SPEED
-        target = min(
-            self.cfg.CROSSROADS_SPEED,
-            self.cfg.TARGET_SPEED,
-            v_curve,
-            v_front,
-            v_signal,
-            v_conflict,
-            v_end,
-        )
-        self._last_target_speed = target
-        line_warn = self.cfg.CROSSROADS_LINE_WARN_DIST
-        line_critical = self.cfg.CROSSROADS_LINE_CRITICAL_DIST
-        line_bias = self.cfg.CROSSROADS_LINE_BIAS_GAIN
-        in_turn_junction = False
-        if junction is not None:
-            if (left_turn and self._left_committed
-                    and distance_2d(pos, junction)
-                    <= self.cfg.UNPROTECTED_LEFT_JUNCTION_CLEAR):
-                in_turn_junction = True
-        if in_turn_junction:
-            # 路口内转弯必然跨越车道边界（左转跨对向车道），此时禁用
-            # “远离最近线”的转向偏置和低速惩罚，避免转向与转弯方向
-            # 对抗、在路口内蠕行。
-            line_warn = -1.0
-            line_critical = -1.0
-            line_bias = 0.0
-        vc = self._control_speed_regulated(
-            msg, target, u_turn=False,
-            line_warn=line_warn,
-            line_critical=line_critical,
-            line_bias_gain=line_bias,
-            decel_limit=self.cfg.CROSSROADS_SIGNAL_DECEL,
-        )
-        over = max(
-            0.0, msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh
-        )
-        self._max_over_limit_kmh = max(self._max_over_limit_kmh, over)
-        return vc
-
-    # ---------- 左侧车道超车专项控制 ----------
     def _find_overtake_front(self, msg: SimCarMsg, pos: Vector3, yaw: float):
         """找前方尚未横向错开的前车，返回 ``(ob, 纵向距离, 横向距离)``。
 
@@ -9628,6 +9824,11 @@ class SingleCarController:
         self._park_prev_throttle = 0.0       # 上一帧油门（命令限幅用）
         self._park_replan_tries = 0          # 规划失败后回退补进的次数
         self._park_prev_brake = 0.0          # 上一帧刹车（命令限幅用）
+        self._park_cmd_frames = 0            # 垂直泊车命令帧计数
+                                             # （起步几帧软油门，防 |a|>5）
+        self._park_throttle_cap = 0.004      # 垂直泊车自适应油门上限定
+                                             # （从极小值按实测加速度放大）
+        self._park_last_phase = None         # 上一个泊车阶段（换向重软起步）
         # 解析倒车路径的圆弧段信息 (s0, 弧长, 带符号曲率)，供前馈直接使用
         self._park_v_arc = None
         self._park_v_rear_path = None   # 后轴轨迹（中心轨迹沿行进方向平移得到）
@@ -11332,6 +11533,8 @@ class SingleCarController:
                 print("[限速行驶评分自检] 警告：检测到车身越过禁压线，需要降低车速或收紧跟踪")
 
         if self._saw_crossroads:
+            print("[十字路口通行评分自检] 控制已切换为 li.py 路口管线"
+                  "（状态见 [LI路口]/[信号灯] 日志）")
             if math.isinf(self._min_body_margin):
                 margin_text = "inf（未检测到禁压线）"
             else:
@@ -11358,14 +11561,20 @@ class SingleCarController:
                 f"min_other_distance={other_text} | "
                 f"min_end_distance={end_text} | "
                 f"yielded={'是' if self._cross_yielded else '否'} | "
+                f"line_cross_state="
+                f"{self._line_cross_state.name
+                   if self._line_cross_state is not None else '-'} | "
+                f"line_cross_speed={self._line_cross_speed:.2f}m/s | "
                 f"red_violation={'是' if self._cross_red_violation else '否'}"
             )
             if self._min_body_margin < 0.0:
                 print("[十字路口通行评分自检] 警告：检测到车身越过禁压线，需要降低车速或收紧跟踪")
             if self._cross_red_violation:
                 print(
-                    "[十字路口通行评分自检] 警告：检测到红灯通行，"
-                    "违反信号灯会按 5*v 扣分"
+                    "[十字路口通行评分自检] 警告：车头越线瞬间为红灯 "
+                    f"v={self._cross_red_violation_speed:.2f}m/s，"
+                    f"预计扣 "
+                    f"{5.0 * self._cross_red_violation_speed:.1f} 分"
                 )
             if (not math.isinf(self._cross_head_gap)
                     and not (0.0 <= self._cross_head_gap <= 3.0)):
@@ -11386,6 +11595,8 @@ class SingleCarController:
                 )
 
         if self._saw_unprotected_left:
+            print("[无保护左转评分自检] 控制已切换为 li.py 路口管线"
+                  "（状态见 [LI路口]/[信号灯] 日志）")
             if math.isinf(self._min_body_margin):
                 margin_text = "inf（未检测到禁压线）"
             else:
@@ -11414,6 +11625,10 @@ class SingleCarController:
                 f"min_end_distance={end_text} | "
                 f"yielded={'是' if self._cross_yielded else '否'} | "
                 f"committed={'是' if self._left_committed else '否'} | "
+                f"line_cross_state="
+                f"{self._line_cross_state.name
+                   if self._line_cross_state is not None else '-'} | "
+                f"line_cross_speed={self._line_cross_speed:.2f}m/s | "
                 f"red_violation={'是' if self._cross_red_violation else '否'}"
             )
             if self._min_body_margin < 0.0:
@@ -11423,7 +11638,7 @@ class SingleCarController:
                 )
             if self._cross_red_violation:
                 print(
-                    "[无保护左转评分自检] 警告：检测到红灯通行 "
+                    "[无保护左转评分自检] 警告：车头越线瞬间为红灯 "
                     f"v={self._cross_red_violation_speed:.2f}m/s，"
                     f"预计扣 {5.0 * self._cross_red_violation_speed:.1f} 分"
                 )
@@ -11481,6 +11696,10 @@ class SingleCarController:
                 f"committed={'是' if self._right_committed else '否'} | "
                 f"end_stopped={'是' if self._right_end_stopped else '否'} | "
                 f"min_end_distance={end_text} | "
+                f"line_cross_state="
+                f"{self._line_cross_state.name
+                   if self._line_cross_state is not None else '-'} | "
+                f"line_cross_speed={self._line_cross_speed:.2f}m/s | "
                 f"red_violation={'是' if self._cross_red_violation else '否'}"
             )
             if self._min_body_margin < 0.0:
@@ -11490,7 +11709,7 @@ class SingleCarController:
                 )
             if self._cross_red_violation:
                 print(
-                    "[有行人右转评分自检] 警告：检测到红灯通行 "
+                    "[有行人右转评分自检] 警告：车头越线瞬间为红灯 "
                     f"v={self._cross_red_violation_speed:.2f}m/s，"
                     f"预计扣 {5.0 * self._cross_red_violation_speed:.1f} 分"
                 )
@@ -12785,6 +13004,35 @@ class SingleCarController:
         vc.steering = steering_control(pos, yaw, v, msg.trajectory, cfg)
         return vc
 
+    def _green_line_bias(self, msg: SimCarMsg, pos: Vector3,
+                         yaw: float) -> float:
+        """绿灯禁行：车身接近禁压线（含双黄线）时给出远离该线的转向偏置。"""
+        if self._line_index is None:
+            return 0.0
+        clearance, qx, qy = self._line_index.nearest_with_point(
+            pos, self.cfg.LINE_INDEX_MAX_DIST)
+        if not (math.isfinite(clearance) and clearance > 1e-6):
+            return 0.0
+        body_margin = clearance - msg.main_vehicle.width * 0.5
+        if body_margin >= self.cfg.LINE_WARN_DIST:
+            return 0.0
+        away_x, away_y = pos.x - qx, pos.y - qy
+        norm = math.hypot(away_x, away_y)
+        if norm <= 1e-6:
+            return 0.0
+        forward_to_line = ((qx - pos.x) * math.cos(yaw)
+                           + (qy - pos.y) * math.sin(yaw))
+        if forward_to_line <= -1.0:
+            return 0.0
+        away_left = away_x * (-math.sin(yaw)) + away_y * math.cos(yaw)
+        severity = clamp(
+            (self.cfg.LINE_WARN_DIST - body_margin)
+            / max(self.cfg.LINE_WARN_DIST, 1e-3), 0.0, 1.0)
+        return clamp(
+            -self.cfg.GREEN_LINE_BIAS_GAIN * severity
+            * clamp(away_left / norm, -1.0, 1.0),
+            -0.20, 0.20)
+
     def _control_wait_light(self, msg: SimCarMsg) -> VehicleControl:
         """停止线前等待（红灯 / 绿灯禁行）：车头停在 0-3m（目标 2m）。
 
@@ -12809,12 +13057,23 @@ class SingleCarController:
 
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
+        if self.scene_kind == SceneKind.HOLD_GAP:
+            # 更新实测加速度，供下面的 |a|≤5 保护使用（只影响本场景）
+            self._update_longitudinal_state(msg)
 
         s = max(d - self.cfg.STOP_LINE_RANGE, 0.0)
         if s <= 0.05:
-            # 已到达目标停车点：全力保持，确保车头停在 0-3m 区间内
+            # 已到达目标停车点：全力保持，确保车头停在 0-3m 区间内。
+            # 绿灯禁行还带速度到点时把刹车限到约 5m/s²（0.67 行程），
+            # 避免最后一脚重刹让 |a| 超 5 丢掉加分；停稳后仍用满刹保持。
             vc.throttle = 0.0
-            vc.brake = 1.0
+            if (self.scene_kind == SceneKind.HOLD_GAP
+                    and abs(msg.main_vehicle.speed) > 0.3):
+                vc.brake = min(
+                    1.0,
+                    self.cfg.MAX_ACCEL / max(self.cfg.A_FULL_BRAKE, 1e-3))
+            else:
+                vc.brake = 1.0
             vc.steering = 0.0
             return vc
 
@@ -12827,6 +13086,10 @@ class SingleCarController:
             # 高于安全曲线：按速度差分级刹车（限幅保证 |a| 不超 5）
             vc.throttle = 0.0
             vc.brake = min(0.62, (v - v_profile) * 0.8)
+            if (self.scene_kind == SceneKind.HOLD_GAP
+                    and self._accel_f < -4.5):
+                # 实测减速度已逼近 5：略松刹车，保住 |a|≤5 加分项
+                vc.brake = max(0.0, vc.brake - 0.12)
         elif v < v_profile - 0.15:
             # 低于曲线：轻油门贴住曲线，避免停车点离停止线过远
             vc.throttle = min(0.4, (v_profile - v) * 0.5)
@@ -12834,9 +13097,14 @@ class SingleCarController:
         else:
             vc.throttle = 0.0
             vc.brake = 0.0
-        vc.steering = steering_control(
+        steer = steering_control(
             pos, yaw, v, msg.trajectory, self.cfg,
         )
+        if self.scene_kind == SceneKind.HOLD_GAP:
+            # 车身边缘贴近双黄线/实线时主动回正，避免压线
+            steer = clamp(
+                steer + self._green_line_bias(msg, pos, yaw), -1.0, 1.0)
+        vc.steering = steer
         return vc
 
     # ==================== 通用 / 异形（斜列）泊车（移植自 controller1） ====================
@@ -13091,6 +13359,18 @@ class SingleCarController:
                 staging_s = (max(lateral,
                                  half_len + self.cfg.PARK_STAGING_EXTRA)
                              + self.cfg.PARK_REVERSE_STRAIGHT_EXTRA)
+            # 规则要求「车尾先行驶过停车位再倒车」：无论前方有没有
+            # 参考车，准备点都要保证车尾越过车位沿车道方向的远边，
+            # 否则倒车起点太靠前，需要大转角，车头容易扫到双黄线。
+            lane_extent = slot.width
+            if slot.length > 0.0 and slot.width > slot.length:
+                lane_extent = slot.length
+            min_staging_s = (
+                0.5 * max(lane_extent, 2.0)
+                + half_len
+                + self.cfg.VERTICAL_PARK_STAGE_REAR_MARGIN
+            )
+            staging_s = max(staging_s, min_staging_s)
             # 准备点向车位一侧偏移一点（远离可能的黄色实线）。倒车时车头
             # 会向车道另一侧摆动，停在车道正中容易让车头扫到黄实线。
             # 偏移量同时受车道右边界约束，窄车道也不会因为靠右而压右边线。
@@ -13479,6 +13759,35 @@ class SingleCarController:
                   min(self._park_prev_throttle + step, thr))
         brk = max(self._park_prev_brake - step,
                   min(self._park_prev_brake + step, brk))
+        if not self._park_angled:
+            # 垂直泊车（2.21）：起步前 0.4s 只给极小油门，避开这个
+            # 仿真「第一脚油门响应极强」造成的加速度尖峰。
+            self._park_cmd_frames += 1
+            if self._park_cmd_frames <= 12:
+                thr = min(thr, 0.03)
+            if thr > 0.0:
+                # 自适应油门上限定：从 0.004 起，实测加速度安全时缓慢
+                # 放大，逼近上限时立即收缩。这个仿真「小油门响应很强」
+                # 且非线性，固定 0.15 起步很容易出现 |a|>5。
+                if (self._accel_f > 3.0 or self._a_raw > 4.5):
+                    self._park_throttle_cap = max(
+                        0.002, self._park_throttle_cap * 0.5)
+                elif (self._accel_f < 2.0 and speed < 1.8
+                      and self._park_throttle_cap < 0.15):
+                    self._park_throttle_cap = min(
+                        0.15,
+                        self._park_throttle_cap * 1.08 + 0.001)
+                thr = min(thr, self._park_throttle_cap)
+            # 实测加速度保护放在斜率限幅之后：一旦实测 |a| 逼近 5，
+            # 这一帧就必须立刻削减，不能被「每帧最多变化 0.06」拖住。
+            if thr > 0.0:
+                acc = max(self._accel_f, self._a_raw)
+                if acc > 2.8:
+                    thr = min(thr, max(0.0, (4.3 - acc) * 0.12))
+            if brk > 0.0:
+                dec = max(-self._accel_f, -self._a_raw)
+                if dec > 2.8:
+                    brk = min(brk, max(0.0, (4.3 - dec) * 0.30))
         self._park_prev_throttle = thr
         self._park_prev_brake = brk
         vc.throttle = thr
@@ -13489,6 +13798,11 @@ class SingleCarController:
         """垂直/斜列泊车阶段分派。"""
         phase = self._park_phase
         used = msg.scene_status.used_time
+        # 垂直泊车每次换向/换阶段都重新软起步，避免前进油门沿用到倒车
+        if not self._park_angled and phase != self._park_last_phase:
+            self._park_last_phase = phase
+            self._park_throttle_cap = 0.004
+            self._park_cmd_frames = 0
         # 更新纵向加速度估计和评分遥测（原 _vp_* 流程里由
         # _update_longitudinal_state/_record_line_margin 完成）。
         self._update_longitudinal_state(msg)
@@ -13558,9 +13872,12 @@ class SingleCarController:
                      or (ahead <= 0.05 and d_stage <= 0.80)
                      or timeout
                      # 卡在准备点附近（被邻车/边界挡住或仿真低速停住）
-                     # 超过 2s 也直接进入倒车，不能一直停在 APPROACH。
+                     # 超过 3s 也直接进入倒车，不能一直停在 APPROACH。
+                     # 6s 后即使离准备点还远也强制按当前位置规划倒车，
+                     # 避免车辆在车道里原地等到 200s 超时。
                      or (not self._park_angled and speed <= 0.05
-                         and elapsed > 2.0 and d_stage <= 2.5))
+                         and elapsed > 3.0
+                         and (d_stage <= 4.0 or elapsed > 6.0)))
 
         if stop_zone:
             # 先刹停，再挂倒挡；不允许带着前进速度换向。
@@ -14195,6 +14512,24 @@ class SingleCarController:
                                msg.main_vehicle.width * 0.5)
         return self._park_vertical_line_clearance_points(pos, yaw, corners)
 
+    def _park_vertical_front_line_clearance(self, msg: SimCarMsg,
+                                            pos: Vector3,
+                                            yaw: float) -> float:
+        """车头两个前角到双黄线的最小安全余量（m）。
+
+        倒车入库时车尾向车位里摆，车头会向车道另一侧外摆；车头扫过
+        双黄线是垂直泊车最常见的压线方式，所以单独看两个前角。
+        """
+        hx, hy = math.cos(yaw), math.sin(yaw)
+        half_len = msg.main_vehicle.length * 0.5
+        half_wid = msg.main_vehicle.width * 0.5
+        corners = rect_corners(pos.x, pos.y, hx, hy, half_len, half_wid)
+        front = [
+            p for p in corners
+            if (p[0] - pos.x) * hx + (p[1] - pos.y) * hy > 0.0
+        ]
+        return self._park_vertical_line_clearance_points(pos, yaw, front)
+
     def _park_vertical_pose_clearance(self, msg: SimCarMsg, pos: Vector3,
                                       yaw: float) -> float:
         """当前位姿与同排停放车的真实矩形间隙（m）。"""
@@ -14272,6 +14607,8 @@ class SingleCarController:
         # 规划器已对整条曲线校核过（最小约 0.90m）。运行时只做「即将压线」
         # 的兜底，阈值取 1/4 安全余量，否则一挂倒挡就刹停、永远倒不了车。
         line_clear = self._park_vertical_pose_line_clearance(msg, pos, yaw)
+        front_clear = self._park_vertical_front_line_clearance(
+            msg, pos, yaw)
         # 倒车评分遥测：最高倒车速度、最小邻车间隙/中心距、最小黄线余量。
         self._park_max_reverse_speed = max(
             self._park_max_reverse_speed, speed
@@ -14282,6 +14619,25 @@ class SingleCarController:
         self._park_min_left_clearance = min(
             self._park_min_left_clearance, line_clear
         )
+        # 车头前角单独兜底：车尾往车位里摆时，车头最容易扫到双黄线。
+        if front_clear < self.cfg.VERTICAL_PARK_FRONT_LINE_STOP:
+            if not self._park_line_blocked:
+                self._park_line_blocked = True
+                print(f"[park-v] 车头距双黄线仅 {front_clear:.2f}m，"
+                      f"立即刹停")
+            vc.throttle = 0.0
+            vc.brake = 1.0
+            vc.steering = 0.0
+            if (not self._park_angled and speed <= 0.08
+                    and self._park_adjust_shuttles
+                    < self.cfg.VERTICAL_PARK_ADJUST_MAX
+                    and used < 160.0):
+                ok, _why = self._park_vertical_pose_ok(msg)
+                if ok:
+                    return self._park_enter_hold(msg)
+                return self._park_vertical_begin_adjust(
+                    msg, used, f"车头黄线余量 {front_clear:.2f}m")
+            return self._park_vertical_limit(vc, speed)
         if line_clear < 0.10:
             if not self._park_line_blocked:
                 self._park_line_blocked = True
@@ -14301,6 +14657,46 @@ class SingleCarController:
                     msg, used, f"黄线余量 {line_clear:.2f}m")
             return self._park_vertical_limit(vc, speed)
         self._park_line_blocked = False
+
+        # 车位白线连续保护：车尾快越过车位深处的白线就提前刹停；
+        # 车身在车位横向的投影已经压到侧白线（入口处斜着进）就停下
+        # 揉库，避免「进去时压白线」。
+        side_clear, rear_clear, near_slot = \
+            self._park_vertical_slot_clearances(msg, pos, yaw)
+        if near_slot:
+            brake_dist = speed * speed / (2.0 * 3.5)
+            if rear_clear <= 0.12 + brake_dist:
+                vc.throttle = 0.0
+                vc.brake = 1.0
+                vc.steering = 0.0
+                if speed <= 0.08:
+                    ok, _why = self._park_vertical_pose_ok(msg)
+                    if ok:
+                        return self._park_enter_hold(msg)
+                    if (not self._park_angled
+                            and self._park_adjust_shuttles
+                            < self.cfg.VERTICAL_PARK_ADJUST_MAX
+                            and used < 160.0):
+                        return self._park_vertical_begin_adjust(
+                            msg, used,
+                            f"车尾距后白线 {rear_clear:.2f}m")
+                return self._park_vertical_limit(vc, speed)
+            if side_clear < 0.03:
+                vc.throttle = 0.0
+                vc.brake = 1.0
+                vc.steering = 0.0
+                if speed <= 0.08:
+                    ok, _why = self._park_vertical_pose_ok(msg)
+                    if ok:
+                        return self._park_enter_hold(msg)
+                    if (not self._park_angled
+                            and self._park_adjust_shuttles
+                            < self.cfg.VERTICAL_PARK_ADJUST_MAX
+                            and used < 160.0):
+                        return self._park_vertical_begin_adjust(
+                            msg, used,
+                            f"侧白线余量 {side_clear:.2f}m")
+                return self._park_vertical_limit(vc, speed)
 
         # 用户要求：不强制停在正中央，车身完整进入车位、不压车位白线、
         # 航向基本摆正即可驻车。低速时一旦满足就不再往深处倒。
@@ -14375,12 +14771,16 @@ class SingleCarController:
                            max(look, 0.5))
         steer_cmd = math.degrees(delta) / 45.0
         vc.steering = max(-1.0, min(1.0, steer_cmd))
-        if not self._park_angled and line_clear < 0.20:
-            # 车头外摆快贴近双黄线：按余量把方向回正，宁可先倒直线，
-            # 也不要继续外摆压线；余量恢复后再沿规划曲线倒车。
-            # 阈值用 0.20 而不是 0.30：正常倒车起点车头离黄线本来就近，
-            # 0.30 会把方向盘一直压住，车倒不进车位。
-            fade = clamp((line_clear - 0.05) / 0.15, 0.0, 1.0)
+        if (not self._park_angled
+                and front_clear < self.cfg.VERTICAL_PARK_FRONT_LINE_WARN):
+            # 车头前角外摆快贴近双黄线：按前角余量把方向回正，宁可先
+            # 倒直线，也不要继续外摆压线；余量恢复后再沿规划曲线倒车。
+            fade = clamp(
+                (front_clear - self.cfg.VERTICAL_PARK_FRONT_LINE_STOP)
+                / max(self.cfg.VERTICAL_PARK_FRONT_LINE_WARN
+                      - self.cfg.VERTICAL_PARK_FRONT_LINE_STOP, 1e-3),
+                0.0, 1.0,
+            )
             vc.steering *= fade
 
         # 调试：每 0.5s 打印一次倒车跟踪状态，便于核对实际轨迹与规划偏差。
@@ -14422,7 +14822,12 @@ class SingleCarController:
             target_v = self.cfg.PARK_VERTICAL_REVERSE_SPEED
             if clear < self.cfg.PARK_VERTICAL_MIN_CLEAR:
                 target_v = min(target_v, 0.30)
-            if line_clear < 0.20:
+            # 车头前角离双黄线越近，倒车越慢，给转向回正留时间
+            if front_clear < self.cfg.VERTICAL_PARK_FRONT_LINE_WARN:
+                target_v = min(target_v, 0.20)
+            if front_clear < 0.20:
+                target_v = min(target_v, 0.12)
+            elif line_clear < 0.20:
                 target_v = min(target_v, 0.25)
             # 匀速速度环：误差小步修正 + 小死区，避免「一脚油冲高、
             # 再急刹」造成的速度振荡（实测 0.1~1.2m/s 来回跳）。
@@ -14438,6 +14843,47 @@ class SingleCarController:
                 vc.throttle = 0.015
                 vc.brake = 0.0
         return self._park_vertical_limit(vc, speed)
+
+    def _park_vertical_slot_clearances(self, msg: SimCarMsg,
+                                       pos: Vector3, yaw: float):
+        """当前车身相对车位白线框的 (侧线余量, 后线余量, 是否在车位附近)。
+
+        正值表示在车位框内。侧线余量 = 车位半宽 - 车身在车位横向的
+        投影半宽；后线余量 = 车尾到车位深处白线的距离。倒车过程中用
+        这两个量提前刹停，避免车尾越过车位深处的白线或车身扫到侧白线。
+        """
+        slot = self._park_slot
+        if slot is None:
+            return float("inf"), float("inf"), False
+        if self._park_nose is not None:
+            axis = math.atan2(self._park_nose[1], self._park_nose[0])
+        elif self._park_axis is not None:
+            axis = math.atan2(self._park_axis[1], self._park_axis[0])
+        else:
+            return float("inf"), float("inf"), False
+        half_l = max(getattr(slot, "length", 0.0) or 0.0, 0.0) * 0.5
+        half_w = max(getattr(slot, "width", 0.0) or 0.0, 0.0) * 0.5
+        if half_l <= 0.1 or half_w <= 0.1:
+            return float("inf"), float("inf"), False
+        c, s = math.cos(axis), math.sin(axis)
+        rx = pos.x - slot.pos_x
+        ry = pos.y - slot.pos_y
+        along = rx * c + ry * s
+        lat = -rx * s + ry * c
+        near = (abs(lat) <= half_w + 1.0
+                and -half_l - 1.0 <= along <= half_l + 1.0)
+        if not near:
+            return float("inf"), float("inf"), False
+        dyaw = norm_angle(yaw - axis)
+        half_len = msg.main_vehicle.length * 0.5
+        half_wid = msg.main_vehicle.width * 0.5
+        lat_ext = (abs(half_len * math.sin(dyaw))
+                   + abs(half_wid * math.cos(dyaw)))
+        lon_ext = (abs(half_len * math.cos(dyaw))
+                   + abs(half_wid * math.sin(dyaw)))
+        side_clear = half_w - (abs(lat) + lat_ext)
+        rear_clear = (along - lon_ext) - (-half_l)
+        return side_clear, rear_clear, True
 
     def _park_vertical_pose_ok(self, msg: SimCarMsg) -> tuple[bool, str]:
         """判断车辆是否已经停进车位且不压车位白线。
@@ -14477,6 +14923,7 @@ class SingleCarController:
                 c_along = ((pos.x - cx0) * c + (pos.y - cy0) * s)
                 if abs(c_along) > half_l:
                     return False, "车身未进入车位"
+                margin = self.cfg.VERTICAL_PARK_SLOT_MARGIN
                 for al in (ego_l, -ego_l):
                     for la in (ego_w, -ego_w):
                         wx = pos.x + al * c - la * s
@@ -14484,13 +14931,15 @@ class SingleCarController:
                         rx, ry = wx - cx0, wy - cy0
                         along = rx * c + ry * s
                         lat = -rx * s + ry * c
-                        if abs(lat) > half_w - 0.03:
+                        if abs(lat) > half_w - margin:
                             return False, "压车位侧白线"
-                        if along < -half_l + 0.03:
+                        if along < -half_l + margin:
                             return False, "压车位后白线"
-                        # 入口一侧允许最多 0.15m 伸出：车尾第一次越过
-                        # 最前面的线不计压线。
-                        if along > half_l + 0.15:
+                        # 入口一侧只允许极小伸出：车尾第一次越过入口线
+                        # 不计压线，但最终停车必须整车在车位框内。
+                        if (along
+                                > half_l
+                                + self.cfg.VERTICAL_PARK_ENTRY_OVERHANG):
                             return False, "车身未进入车位"
         line_clear = self._park_vertical_pose_line_clearance(msg, pos, yaw)
         if line_clear < 0.05:
@@ -16851,6 +17300,1219 @@ class SingleCarController:
                       f"距车位中心 {d:.2f}m")
             else:
                 print(f"[park] 已保持 {self.cfg.PARK_HOLD_TIME:.0f}s")
+        return vc
+
+
+# ==================== li.py 路口控制管线（移植） ====================
+# 十字路口通行 / 无保护左转改为完全使用 li.py 的路口管线：
+#   Path 弧长投影 → 选灯/停止线 → 红灯停车/左转超时放行 → 路口让行
+#   → 跟车防撞 → 纵向级联控制 → 纯追踪转向。
+# 原有 SingleCarController 中的 _control_crossroads/_control_left_turn
+# 只保留薄委托入口，实际控制全部由 LiIntersectionController 完成。
+class LiConfig:
+    INTERSECTION_SPEED = 8.0     # 路口巡航速度 m/s
+    MAX_SPEED = 15.8             # 硬上限
+    ACCEL = 4.0                  # 规划加速度
+    DECEL = 3.0                  # 停车线规划减速度
+    LATERAL_ACCEL = 1.5          # 弯道横向加速度上限
+    MAX_ACCEL_FEEDBACK = 4.0
+    MAX_DECEL_FEEDBACK = 5.5
+
+    LOOKAHEAD_MIN = 1.2
+    LOOKAHEAD_GAIN = 0.40
+    LOOKAHEAD_MAX = 8.0
+    STEERING_GAIN = 2.0
+    STEERING_RATE = 0.35
+
+    FOLLOW_GAP = 6.0
+    FOLLOW_MIN_GAP = 6.0
+    FOLLOW_LATERAL = 2.2
+    FOLLOW_HORIZON = 50.0
+    SAFETY_GAP = 5.2
+
+    # 交通灯：灯可能装在路口远侧，发现距离要明显大于停止线距离
+    SIGNAL_LIGHT_HORIZON = 120.0
+    STOP_LINE_MARGIN = 1.5       # 车头停在停止线前 1.5m（规则 0~3m）
+    ZEBRA_STOP_GAP = 3.0         # 参考斑马线时多留的提前量
+    SIGNAL_LATERAL = 12.0
+    YELLOW_EXTRA_DIST = 2.0
+    UNPROTECTED_LEFT_WAIT = 3.0  # 无保护左转红灯超时放行 s
+    SIGNAL_STUCK_WAIT = 20.0     # 普通路口红灯长时间不变兜底 s
+    SIGNAL_STUCK_SPEED = 6.0     # 强制放行后的限速 m/s
+
+    # 路口
+    INTERSECTION_HORIZON = 35.0
+    CROSS_TRAFFIC_HORIZON = 20.0
+    PEDESTRIAN_HORIZON = 16.0
+    PEDESTRIAN_LATERAL = 5.0
+
+
+def _li_clamp(value: float, lower: float, upper: float) -> float:
+    return lower if value < lower else upper if value > upper else value
+
+
+def _li_wrap_angle(rad: float) -> float:
+    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _li_xy(point) -> tuple[float, float]:
+    if hasattr(point, "x") and hasattr(point, "y"):
+        return float(point.x), float(point.y)
+    return float(point[0]), float(point[1])
+
+
+def _li_ego_yaw(msg) -> float:
+    """航向角。官方示例用 -radians(ori_z) 与 msg.trajectory 对齐。"""
+    return -math.radians(float(msg.pose_gnss.ori_z))
+
+
+def _li_smoothstep(t: float) -> float:
+    t = _li_clamp(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _li_dedupe_points(points, min_dist: float = 0.05):
+    result: list[tuple[float, float]] = []
+    for point in points:
+        x, y = _li_xy(point)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        if (not result
+                or math.hypot(x - result[-1][0],
+                              y - result[-1][1]) >= min_dist):
+            result.append((x, y))
+    return result
+
+
+class LiPath:
+    """离散路径 + 弧长参数化投影（Frenet 坐标 s/d）。"""
+
+    def __init__(self, points):
+        pts = _li_dedupe_points(points)
+        if len(pts) == 1:
+            pts = [pts[0], pts[0]]
+        self.points = pts
+        self.seg_len: list[float] = []
+        self.s: list[float] = [0.0]
+        total = 0.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            length = math.hypot(x1 - x0, y1 - y0)
+            self.seg_len.append(length)
+            total += length
+            self.s.append(total)
+        self.length = total
+
+    @property
+    def is_empty(self) -> bool:
+        return len(self.points) < 2 or self.length < 0.5
+
+    @property
+    def end(self) -> tuple[float, float]:
+        return self.points[-1]
+
+    def project(self, x: float, y: float, hint: int | None = None,
+                window: int = 120) -> tuple[float, float, int]:
+        n = len(self.points)
+        if n < 2:
+            return (0.0, math.hypot(x - self.points[0][0],
+                                    y - self.points[0][1]), 0)
+        if hint is None:
+            i0, i1 = 0, n - 2
+        else:
+            i0 = max(0, hint - window)
+            i1 = min(n - 2, hint + window)
+
+        best_d2 = float("inf")
+        best_s = best_d = 0.0
+        best_i = i0
+        for i in range(i0, i1 + 1):
+            ax, ay = self.points[i]
+            bx, by = self.points[i + 1]
+            vx, vy = bx - ax, by - ay
+            length2 = vx * vx + vy * vy
+            if length2 < 1e-12:
+                t = 0.0
+            else:
+                t = _li_clamp(
+                    ((x - ax) * vx + (y - ay) * vy) / length2, 0.0, 1.0)
+            px, py = ax + t * vx, ay + t * vy
+            d2 = (x - px) ** 2 + (y - py) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_i = i
+                best_s = self.s[i] + t * self.seg_len[i]
+                seg_len = math.sqrt(length2)
+                best_d = 0.0 if seg_len < 1e-9 else (
+                    vx * (y - ay) - vy * (x - ax)) / seg_len
+        if hint is not None and math.sqrt(best_d2) > 8.0:
+            return self.project(x, y, hint=None)
+        return best_s, best_d, best_i
+
+    def _segment_index(self, s: float) -> int:
+        s = _li_clamp(s, 0.0, self.length)
+        lo, hi = 0, len(self.seg_len) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.s[mid + 1] < s:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def point_at(self, s: float) -> tuple[float, float]:
+        s = _li_clamp(s, 0.0, self.length)
+        i = self._segment_index(s)
+        seg = self.seg_len[i]
+        if seg < 1e-9:
+            return self.points[i]
+        t = (s - self.s[i]) / seg
+        ax, ay = self.points[i]
+        bx, by = self.points[i + 1]
+        return ax + t * (bx - ax), ay + t * (by - ay)
+
+    def heading_at(self, s: float) -> float:
+        s = _li_clamp(s, 0.0, self.length)
+        i = self._segment_index(s)
+        ax, ay = self.points[i]
+        bx, by = self.points[min(i + 1, len(self.points) - 1)]
+        if math.hypot(bx - ax, by - ay) < 1e-9 and i + 2 < len(self.points):
+            bx, by = self.points[i + 2]
+        return math.atan2(by - ay, bx - ax)
+
+    def smooth_heading(self, s: float, half: float = 2.0) -> float:
+        a = self.point_at(max(0.0, s - half))
+        b = self.point_at(min(self.length, s + half))
+        if math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-9:
+            return self.heading_at(s)
+        return math.atan2(b[1] - a[1], b[0] - a[0])
+
+    def max_curvature_ahead(self, s: float, ahead: float,
+                            step: float = 3.0) -> float:
+        s0 = _li_clamp(s, 0.0, self.length)
+        s1 = min(self.length, s0 + ahead)
+        if s1 - s0 < step:
+            return 0.0
+        max_curv = 0.0
+        cur = s0
+        prev_heading = self.smooth_heading(cur)
+        while cur < s1:
+            nxt = min(s1, cur + step)
+            heading = self.smooth_heading(nxt)
+            curv = abs(_li_wrap_angle(heading - prev_heading)) / max(
+                nxt - cur, 1e-6)
+            max_curv = max(max_curv, curv)
+            prev_heading = heading
+            cur = nxt
+        return max_curv
+
+    def curvature_at(self, s: float, half: float = 2.0) -> float:
+        lo = max(0.0, s - half)
+        hi = min(self.length, s + half)
+        arc = hi - lo
+        if arc < 0.5:
+            return 0.0
+        return abs(_li_wrap_angle(
+            self.smooth_heading(hi) - self.smooth_heading(lo))) / arc
+
+    def speed_limit_ahead(self, s: float, ahead: float,
+                          lateral_accel: float, decel: float,
+                          base: float) -> float:
+        cap = base
+        d = 0.0
+        while d <= ahead:
+            pos = s + d
+            if pos > self.length:
+                break
+            curv = self.curvature_at(pos)
+            if curv > 1e-3:
+                v_curve = math.sqrt(lateral_accel / curv)
+                allowed = math.sqrt(
+                    v_curve * v_curve + 2.0 * decel * max(d, 0.0))
+                cap = min(cap, allowed)
+            d += 3.0
+        return cap
+
+
+_LI_VEHICLE_TYPES = {
+    ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
+    ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
+    ObstacleType.DYNAMIC,
+}
+_LI_VULNERABLE_TYPES = {
+    ObstacleType.PEDESTRIAN, ObstacleType.BICYCLE, ObstacleType.RIDER,
+    ObstacleType.BICYCLE_STATIC,
+}
+_LI_STRAIGHT, _LI_LEFT_TURN, _LI_RIGHT_TURN = "straight", "left", "right"
+
+
+@dataclass
+class LiLead:
+    obstacle: object
+    s: float
+    d: float
+    ds: float
+    gap: float
+    speed: float
+
+
+@dataclass
+class LiSignalDecision:
+    light_id: str
+    road_id: str
+    state: TrafficLightState
+    remaining: float
+    movement: str
+    s_light: float
+    s_stop_line: float
+    distance_to_stop: float
+
+
+def _li_is_vehicle(ob) -> bool:
+    return ob.type in _LI_VEHICLE_TYPES
+
+
+def _li_is_pedestrian(ob) -> bool:
+    return ob.type in _LI_VULNERABLE_TYPES
+
+
+def _li_planned_movement(path: LiPath, ego_s: float) -> str:
+    """按前方 20m 的航向变化判断直行/左转/右转。"""
+    if path.length < 2.0:
+        return _LI_STRAIGHT
+    s0 = min(path.length, ego_s + 4.0)
+    s1 = min(path.length, ego_s + 20.0)
+    if s1 - s0 < 1.0:
+        s0 = max(0.0, path.length - 20.0)
+        s1 = path.length
+    delta = _li_wrap_angle(
+        path.smooth_heading(s1) - path.smooth_heading(s0))
+    if delta > 0.35:
+        return _LI_LEFT_TURN
+    if delta < -0.35:
+        return _LI_RIGHT_TURN
+    return _LI_STRAIGHT
+
+
+def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
+                   ref_yaw=None) -> list[LiLead]:
+    lateral = cfg.FOLLOW_LATERAL if lateral is None else lateral
+    x0 = float(msg.pose_gnss.pos_x)
+    y0 = float(msg.pose_gnss.pos_y)
+    yaw = _li_ego_yaw(msg) if ref_yaw is None else ref_yaw
+    cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+    leads: list[LiLead] = []
+    for ob in msg.obstacles:
+        if not _li_is_vehicle(ob):
+            continue
+        dx = float(ob.pos_x) - x0
+        dy = float(ob.pos_y) - y0
+        forward = dx * cos_y + dy * sin_y
+        side = -dx * sin_y + dy * cos_y
+        if forward < 0.2 or forward > cfg.FOLLOW_HORIZON:
+            continue
+        if abs(side) > lateral:
+            continue
+        raw_speed = math.hypot(float(ob.vel_x), float(ob.vel_y))
+        if raw_speed > cfg.MAX_SPEED + 5.0:
+            continue
+        leads.append(LiLead(
+            obstacle=ob, s=ego_s + forward, d=side, ds=forward,
+            gap=math.hypot(dx, dy), speed=raw_speed,
+        ))
+    leads.sort(key=lambda item: item.ds)
+    return leads
+
+
+def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiLead]:
+    x0 = float(msg.pose_gnss.pos_x)
+    y0 = float(msg.pose_gnss.pos_y)
+    yaw = _li_ego_yaw(msg)
+    cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+    result: list[LiLead] = []
+    for ob in msg.obstacles:
+        if not _li_is_pedestrian(ob):
+            continue
+        dx = float(ob.pos_x) - x0
+        dy = float(ob.pos_y) - y0
+        forward = dx * cos_y + dy * sin_y
+        side = -dx * sin_y + dy * cos_y
+        if forward < 0.2 or forward > cfg.PEDESTRIAN_HORIZON:
+            continue
+        if abs(side) > cfg.PEDESTRIAN_LATERAL:
+            continue
+        result.append(LiLead(
+            obstacle=ob, s=ego_s + forward, d=side, ds=forward,
+            gap=math.hypot(dx, dy),
+            speed=math.hypot(float(ob.vel_x), float(ob.vel_y)),
+        ))
+    result.sort(key=lambda item: item.ds)
+    return result
+
+
+def _li_state_for_movement(light, movement: str):
+    if movement == _LI_LEFT_TURN:
+        return light.left_state, light.left_remaining_time
+    if movement == _LI_RIGHT_TURN:
+        return light.right_state, light.right_remaining_time
+    return light.straight_state, light.straight_remaining_time
+
+
+def _li_first_zebra_s(static, path: LiPath, ego_s: float,
+                      s_light: float):
+    """找自车前方、该路口附近的第一条斑马线（ZEBRA_CROSSING）弧长。"""
+    if static is None:
+        return None
+    candidates: list[float] = []
+    for road in getattr(static, "roads", []):
+        for lane in getattr(road, "lanes", []) or []:
+            for border in (
+                    getattr(lane, "left_border", None),
+                    getattr(lane, "right_border", None)):
+                if border is None:
+                    continue
+                typ = getattr(border, "type", None)
+                is_zebra = (
+                    typ == LineType.ZEBRA_CROSSING
+                    or getattr(typ, "value", None)
+                    == LineType.ZEBRA_CROSSING.value)
+                if not is_zebra:
+                    continue
+                for point in getattr(border, "path_points", []) or []:
+                    px, py = _li_xy(point)
+                    s, _, _ = path.project(px, py)
+                    if s < ego_s - 1.0:
+                        continue
+                    if abs(s - s_light) > 45.0:
+                        continue
+                    candidates.append(s)
+    if not candidates:
+        return None
+    before = [s for s in candidates if s <= s_light + 5.0]
+    if before:
+        return min(before)
+    return min(candidates)
+
+
+def _li_stop_line_s(static, light, path: LiPath, ego_s: float,
+                    s_light: float):
+    """在静态道路数据中找自车前方、该灯之前、离自车最近的停止线。"""
+    if static is None:
+        return None
+    zebra_s = _li_first_zebra_s(static, path, ego_s, s_light)
+    if zebra_s is not None:
+        return zebra_s
+    route_heading = path.heading_at(min(ego_s + 1.0, path.length))
+    candidates: list[float] = []
+    for road in getattr(static, "roads", []):
+        stop = getattr(road, "stop_line", []) or []
+        if len(stop) < 2:
+            continue
+        p0 = _li_xy(stop[0])
+        p1 = _li_xy(stop[-1])
+        line_heading = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
+        if abs(math.cos(_li_wrap_angle(
+                line_heading - route_heading))) > 0.6:
+            continue
+        begin = getattr(road, "begin_pos", None)
+        end = getattr(road, "end_pos", None)
+        if begin is not None and end is not None:
+            bx, by = _li_xy(begin)
+            ex, ey = _li_xy(end)
+            road_heading = math.atan2(ey - by, ex - bx)
+            if abs(math.cos(_li_wrap_angle(
+                    road_heading - route_heading))) < 0.5:
+                continue
+        for point in stop:
+            px, py = _li_xy(point)
+            s, _, _ = path.project(px, py)
+            if s < ego_s - 3.0:
+                continue
+            if s > s_light + 5.0:
+                continue
+            candidates.append(s)
+    return min(candidates) if candidates else None
+
+
+def _li_first_stop_line_s(static, road_id: str, path: LiPath,
+                          ego_s: float, s_light: float, after_s: float):
+    """找斑马线之后、灯附近的第一条道路停止线（第二个停车点）。"""
+    if static is None:
+        return None
+    candidates: list[float] = []
+
+    def add_point(point) -> None:
+        px, py = _li_xy(point)
+        ps, _, _ = path.project(px, py)
+        if ps < ego_s - 1.0:
+            return
+        if ps <= after_s + 0.5:
+            return
+        if abs(ps - s_light) > 45.0:
+            return
+        candidates.append(ps)
+
+    for road in getattr(static, "roads", []):
+        for point in getattr(road, "stop_line", []) or []:
+            add_point(point)
+        for lane in getattr(road, "lanes", []) or []:
+            for border in (
+                    getattr(lane, "left_border", None),
+                    getattr(lane, "right_border", None)):
+                if border is None:
+                    continue
+                typ = getattr(border, "type", None)
+                is_stop = (
+                    typ == LineType.STOP_LINE
+                    or getattr(typ, "value", None)
+                    == LineType.STOP_LINE.value)
+                if not is_stop:
+                    continue
+                for point in getattr(border, "path_points", []) or []:
+                    add_point(point)
+    return min(candidates) if candidates else None
+
+
+def _li_nearest_road_id(static, x: float, y: float):
+    """按车道中心线（或道路首尾线段）找自车最近的道路 ID。"""
+    if static is None:
+        return None
+    best_id = None
+    best_d = float("inf")
+    for road in getattr(static, "roads", []):
+        points = []
+        for lane in getattr(road, "lanes", []) or []:
+            points.extend(getattr(lane, "path_points", []) or [])
+        if points:
+            for point in points:
+                px, py = _li_xy(point)
+                d = math.hypot(px - x, py - y)
+                if d < best_d:
+                    best_d = d
+                    best_id = road.id
+            continue
+        begin = getattr(road, "begin_pos", None)
+        end = getattr(road, "end_pos", None)
+        if begin is None or end is None:
+            continue
+        ax, ay = _li_xy(begin)
+        bx, by = _li_xy(end)
+        vx, vy = bx - ax, by - ay
+        length2 = vx * vx + vy * vy
+        t = 0.0 if length2 < 1e-9 else max(
+            0.0, min(1.0, ((x - ax) * vx + (y - ay) * vy) / length2))
+        d = math.hypot(x - (ax + t * vx), y - (ay + t * vy))
+        if d < best_d:
+            best_d = d
+            best_id = road.id
+    return best_id
+
+
+def _li_find_signal(msg, static, path: LiPath, ego_s: float,
+                    cfg: LiConfig, movement: str):
+    """找前方最近、且与本车规划方向相关的交通灯。"""
+    best = None
+    best_key = float("inf")
+    ex_, ey_ = path.point_at(ego_s)
+    ego_road = _li_nearest_road_id(static, ex_, ey_)
+    preferred: set[str] = set()
+    if ego_road is not None:
+        preferred.add(ego_road)
+        for road_ in getattr(static, "roads", []):
+            if road_.id == ego_road:
+                preferred.update(
+                    getattr(road_, "predecessor_ids", []) or [])
+                preferred.update(
+                    getattr(road_, "successor_ids", []) or [])
+    for group in getattr(msg, "traffic_light_groups", []):
+        for light in group.traffic_lights:
+            lx, ly = float(light.position.x), float(light.position.y)
+            s_light, d_light, _ = path.project(lx, ly)
+            ds = s_light - ego_s
+            if ds < -2.0 or ds > cfg.SIGNAL_LIGHT_HORIZON:
+                continue
+            if abs(d_light) > cfg.SIGNAL_LATERAL:
+                continue
+            state, remaining = _li_state_for_movement(light, movement)
+            s_line = _li_stop_line_s(
+                static, light, path, ego_s, s_light)
+            if s_line is None:
+                s_line = s_light - 6.0
+            if s_line < ego_s - 0.5:
+                continue
+            key = (s_line - ego_s) + abs(d_light) * 0.2
+            if preferred and str(getattr(
+                    light, "road_id", "")) not in preferred:
+                key += 40.0
+            road = None
+            for candidate_road in getattr(static, "roads", []):
+                if candidate_road.id == getattr(
+                        light, "road_id", None):
+                    road = candidate_road
+                    break
+            if road is not None:
+                route_heading = path.heading_at(s_line)
+                stop = getattr(road, "stop_line", []) or []
+                if len(stop) >= 2:
+                    p0 = _li_xy(stop[0])
+                    p1 = _li_xy(stop[-1])
+                    line_heading = math.atan2(
+                        p1[1] - p0[1], p1[0] - p0[0])
+                    if abs(math.cos(_li_wrap_angle(
+                            line_heading - route_heading))) > 0.6:
+                        key += 30.0
+                begin = getattr(road, "begin_pos", None)
+                end = getattr(road, "end_pos", None)
+                if begin is not None and end is not None:
+                    bx, by = _li_xy(begin)
+                    ex, ey = _li_xy(end)
+                    road_heading = math.atan2(ey - by, ex - bx)
+                    if abs(math.cos(_li_wrap_angle(
+                            road_heading - route_heading))) < 0.5:
+                        key += 30.0
+            if key < best_key:
+                best_key = key
+                best = LiSignalDecision(
+                    light_id=str(getattr(light, "id", "")),
+                    road_id=str(getattr(light, "road_id", "")),
+                    state=state,
+                    remaining=float(remaining),
+                    movement=movement,
+                    s_light=s_light,
+                    s_stop_line=s_line,
+                    distance_to_stop=s_line - ego_s,
+                )
+    return best
+
+
+def _li_cross_traffic_ahead(msg, path, ego_s, cfg,
+                            ego_id=None) -> list[LiLead]:
+    """路口内可能与本车冲突、且正在移动的车辆。"""
+    x0 = float(msg.pose_gnss.pos_x)
+    y0 = float(msg.pose_gnss.pos_y)
+    yaw = _li_ego_yaw(msg)
+    cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+    result: list[LiLead] = []
+    for ob in msg.obstacles:
+        if not _li_is_vehicle(ob):
+            continue
+        if ego_id is not None and int(
+                getattr(ob, "id", -1)) == ego_id:
+            continue
+        dx = float(ob.pos_x) - x0
+        dy = float(ob.pos_y) - y0
+        forward = dx * cos_y + dy * sin_y
+        side = -dx * sin_y + dy * cos_y
+        if forward < -2.0 or forward > cfg.CROSS_TRAFFIC_HORIZON:
+            continue
+        if abs(side) > 6.0:
+            continue
+        speed = math.hypot(float(ob.vel_x), float(ob.vel_y))
+        if speed < 0.8:
+            continue
+        result.append(LiLead(
+            obstacle=ob, s=ego_s + forward, d=side, ds=forward,
+            gap=math.hypot(dx, dy), speed=speed,
+        ))
+    result.sort(key=lambda item: item.ds)
+    return result
+
+
+def _li_approach_speed(distance: float, decel: float,
+                       floor: float = 0.0) -> float:
+    return max(floor, math.sqrt(
+        2.0 * max(decel, 0.1) * max(distance, 0.0)))
+
+
+class LiLongitudinalController:
+    """纵向级联控制：目标速度斜率前馈 + 速度误差 P + 积分。"""
+
+    def __init__(self, cfg: LiConfig):
+        self.cfg = cfg
+        self.reset()
+
+    def reset(self):
+        self.last_throttle = 0.0
+        self.last_brake = 0.0
+        self.integral = 0.0
+        self.brake_gain = 5.0
+        self._v_filter = None
+        self._last_speed = None
+        self._last_time = None
+        self._last_target = None
+        self._target_slope = 0.0
+        self._accel = 0.0
+
+    def command(self, speed: float, target: float,
+                now: float) -> tuple[float, float]:
+        cfg = self.cfg
+        v = abs(speed)
+        target = _li_clamp(target, 0.0, cfg.MAX_SPEED)
+        if self._v_filter is None:
+            self._v_filter = v
+        else:
+            self._v_filter += 0.35 * (v - self._v_filter)
+        if self._last_time is None:
+            dt = 1.0 / 30.0
+        else:
+            dt = _li_clamp(now - self._last_time, 1.0 / 120.0, 0.2)
+        if self._last_speed is not None:
+            self._accel = _li_clamp(
+                (v - self._last_speed) / dt, -12.0, 12.0)
+        if self._last_target is None:
+            raw_slope = 0.0
+        else:
+            raw_slope = (target - self._last_target) / dt
+        self._target_slope += 0.40 * (
+            _li_clamp(raw_slope, -6.0, 6.0) - self._target_slope)
+        self._last_target = target
+        err = target - self._v_filter
+        saturated = (
+            (self.last_throttle > 0.98 and err > 0.0)
+            or (self.last_brake > 0.95 and err < 0.0))
+        if target < 0.1:
+            self.integral *= 0.85
+        elif not saturated:
+            self.integral = _li_clamp(
+                self.integral + err * dt, -3.0, 3.0)
+        a_des = min(self._target_slope, 0.0) + 0.90 * err + 0.20 * self.integral
+        feedforward = _li_clamp(0.06 + 0.011 * target, 0.05, 0.22)
+        if target < 0.12:
+            throttle = 0.0
+            if v < 1.0:
+                brake = 1.0
+            else:
+                brake = _li_clamp(
+                    0.45 + 0.30 * min(v, 2.0), 0.45, 0.95)
+        elif a_des >= 0.0:
+            throttle, brake = _li_clamp(
+                feedforward + a_des / 2.5, 0.0, 1.0), 0.0
+        else:
+            throttle = 0.0
+            brake = _li_clamp(
+                -a_des / max(self.brake_gain, 2.0), 0.0, 0.95)
+        if self.last_brake > 0.2 and v > 1.0 and self._accel < -0.5:
+            observed = _li_clamp(
+                -self._accel / self.last_brake, 2.0, 12.0)
+            self.brake_gain += 0.08 * (observed - self.brake_gain)
+        if throttle > 0.0 and self._accel > cfg.MAX_ACCEL_FEEDBACK:
+            throttle = max(
+                0.03,
+                throttle - (self._accel - cfg.MAX_ACCEL_FEEDBACK) * 0.12)
+        if brake > 0.0 and self._accel < -cfg.MAX_DECEL_FEEDBACK:
+            brake = max(
+                0.05,
+                brake - (-self._accel - cfg.MAX_DECEL_FEEDBACK) * 0.10)
+        throttle = _li_clamp(
+            throttle, max(0.0, self.last_throttle - 0.12),
+            min(1.0, self.last_throttle + 0.12))
+        brake = _li_clamp(
+            brake, max(0.0, self.last_brake - 0.20),
+            min(1.0, self.last_brake + 0.20))
+        if throttle > 0.02:
+            brake = 0.0
+        if brake > 0.02:
+            throttle = 0.0
+        self.last_throttle = throttle
+        self.last_brake = brake
+        self._last_speed = v
+        self._last_time = now
+        return throttle, brake
+
+
+class LiPurePursuit:
+    def __init__(self, cfg: LiConfig):
+        self.cfg = cfg
+        self.last_steering = 0.0
+
+    def reset(self):
+        self.last_steering = 0.0
+
+    def lookahead(self, speed: float) -> float:
+        cfg = self.cfg
+        return _li_clamp(
+            cfg.LOOKAHEAD_MIN + cfg.LOOKAHEAD_GAIN * abs(speed),
+            cfg.LOOKAHEAD_MIN, cfg.LOOKAHEAD_MAX)
+
+    def command(self, msg, path: LiPath, ego_s: float, speed: float,
+                cross_track: float = 0.0,
+                cross_gain: float = 0.10) -> float:
+        if path.is_empty:
+            self.last_steering *= 0.8
+            return self.last_steering
+        x, y = float(msg.pose_gnss.pos_x), float(msg.pose_gnss.pos_y)
+        yaw = _li_ego_yaw(msg)
+        ld = self.lookahead(speed)
+        s_target = min(path.length, ego_s + ld)
+        tx, ty = path.point_at(s_target)
+        if math.hypot(tx - x, ty - y) < 0.3:
+            tx, ty = path.end
+        beta = math.atan2(ty - y, tx - x)
+        err = _li_wrap_angle(beta - yaw)
+        steering = math.degrees(-err) / 45.0 * self.cfg.STEERING_GAIN
+        limit = max(0.25, cross_gain * 2.5)
+        steering += _li_clamp(cross_gain * cross_track, -limit, limit)
+        steering = _li_clamp(steering, -1.0, 1.0)
+        delta = _li_clamp(
+            steering - self.last_steering,
+            -self.cfg.STEERING_RATE, self.cfg.STEERING_RATE)
+        steering = _li_clamp(
+            self.last_steering + delta, -1.0, 1.0)
+        self.last_steering = steering
+        return steering
+
+
+class LiIntersectionController:
+    """li.py 路口管线：十字路口通行 / 无保护左转专用。"""
+
+    def __init__(self, static, cfg: LiConfig | None = None):
+        self.static = static
+        self.cfg = cfg or LiConfig()
+        self.longitudinal = LiLongitudinalController(self.cfg)
+        self.pursuit = LiPurePursuit(self.cfg)
+        self._static_path = None
+        if getattr(static, "route", None):
+            self._static_path = LiPath(static.route)
+        self.scene_name = ""
+        self._last_used_time = 0.0
+        self._last_path = None
+        self._path_source = ""
+        self._hint = None
+        self._route_hint = None
+        self._last_signal = None
+        self._last_target = 0.0
+        self._measure_s = None
+        self._base_target = None
+        self._base_time = None
+        self._last_log = 0.0
+        self._sig_last_d_stop = float("inf")
+        self._reset_signal_state()
+
+    def _reset_signal_state(self):
+        self._red_commit = False
+        self._red_stopped_since = None
+        self._sig_two_stage = False
+        self._sig_zebra_done = False
+        self._sig_line_done = False
+        self._sig_line_s = None
+        self._sig_light_id = ""
+        self._sig_line_stopped_since = None
+        self._sig_red_since = None
+        self._sig_forced_go = False
+        self._sig_forced_until = 0.0
+        self._sig_latch_id = ""
+        self._sig_latch_line = None
+        self._sig_latch_light_s = None
+        self._sig_latch_passed = False
+        self._sig_log_last = 0.0
+        self._last_signal = None
+        self._last_target = 0.0
+        self._sig_last_d_stop = float("inf")
+
+    def _refresh_scene(self, msg):
+        name = str(msg.scene_status.sub_scene_name)
+        used = float(msg.scene_status.used_time)
+        if name != self.scene_name or used + 0.5 < self._last_used_time:
+            if self.scene_name:
+                print(f"[场景切换] {self.scene_name} -> {name}")
+            self.scene_name = name
+            self._hint = None
+            self._route_hint = None
+            self._base_target = None
+            self._base_time = None
+            self._reset_signal_state()
+            self.longitudinal.reset()
+            self.pursuit.reset()
+        self._last_used_time = used
+
+    def _select_path(self, msg) -> LiPath:
+        traj = getattr(msg, "trajectory", None) or []
+        if len(traj) >= 2:
+            candidate = LiPath(traj)
+            if not candidate.is_empty:
+                self._path_source = "trajectory"
+                return candidate
+        if self._static_path is not None and not self._static_path.is_empty:
+            self._path_source = "route"
+            return self._static_path
+        if self._last_path is not None:
+            return self._last_path
+        return LiPath([(0.0, 0.0), (0.0, 0.0)])
+
+    def _base_speed(self, msg, path: LiPath, ego_s: float,
+                    sim_now: float) -> float:
+        cfg = self.cfg
+        target = min(cfg.INTERSECTION_SPEED, cfg.MAX_SPEED)
+        curv_path = path
+        s_curv = ego_s
+        if (self._static_path is not None
+                and not self._static_path.is_empty):
+            x0 = float(msg.pose_gnss.pos_x)
+            y0 = float(msg.pose_gnss.pos_y)
+            rs, rd, ridx = self._static_path.project(
+                x0, y0, hint=self._route_hint)
+            if abs(rd) < 8.0:
+                self._route_hint = ridx
+                curv_path = self._static_path
+                s_curv = rs
+        if curv_path.length > s_curv + 2.0:
+            target = curv_path.speed_limit_ahead(
+                s_curv + 1.0, 45.0, cfg.LATERAL_ACCEL, 2.5, target)
+        if self._base_target is None:
+            self._base_target = target
+            self._base_time = sim_now
+        else:
+            dt = (1.0 / 30.0 if self._base_time is None
+                  else _li_clamp(sim_now - self._base_time,
+                                 1.0 / 120.0, 0.2))
+            target = _li_clamp(
+                target,
+                self._base_target - (4.0 * dt + 0.05),
+                self._base_target + (2.5 * dt + 0.05))
+            self._base_target = target
+            self._base_time = sim_now
+        return max(0.0, target)
+
+    def _must_stop_at_signal(self, msg, measure_path,
+                             signal: LiSignalDecision, speed):
+        cfg = self.cfg
+        state = signal.state
+        if state.name == "RED":
+            return True, "red"
+        if state.name == "YELLOW":
+            brake_dist = (speed * speed / (2 * cfg.DECEL)
+                          + cfg.YELLOW_EXTRA_DIST)
+            return signal.distance_to_stop > brake_dist, "yellow"
+        return False, ""
+
+    def _signal_constraint(self, msg, path, measure_path, measure_s,
+                           ego_s, speed, target):
+        cfg = self.cfg
+        movement = _li_planned_movement(path, ego_s)
+        light_movement = movement
+        if "无保护左转" in self.scene_name and movement == _LI_LEFT_TURN:
+            light_movement = _LI_STRAIGHT
+        ex_, ey_ = measure_path.point_at(measure_s)
+        signal = _li_find_signal(
+            msg, self.static, measure_path, measure_s, cfg,
+            light_movement)
+        if signal is not None:
+            same_light = (
+                signal.light_id == self._sig_latch_id
+                and self._sig_latch_light_s is not None
+                and abs(signal.s_light - self._sig_latch_light_s) < 5.0)
+            if not same_light:
+                self._sig_latch_id = signal.light_id
+                self._sig_latch_line = signal.s_stop_line
+                self._sig_latch_light_s = signal.s_light
+                self._sig_latch_passed = False
+            elif self._sig_latch_line is not None:
+                signal.s_stop_line = self._sig_latch_line
+                signal.distance_to_stop = (
+                    self._sig_latch_line - measure_s)
+            if (not self._sig_latch_passed
+                    and self._sig_latch_line is not None
+                    and measure_s + self._half_length(msg)
+                    > self._sig_latch_line):
+                self._sig_latch_passed = True
+            if self._sig_latch_passed:
+                self._last_signal = signal
+                return target, False
+        if signal is not None and not self._sig_two_stage:
+            zebra_s = _li_first_zebra_s(
+                self.static, measure_path, measure_s, signal.s_light)
+            if zebra_s is not None:
+                line_s = _li_first_stop_line_s(
+                    self.static, signal.road_id, measure_path,
+                    measure_s, signal.s_light, zebra_s)
+                if line_s is not None and 2.0 < line_s - zebra_s < 25.0:
+                    self._sig_two_stage = True
+                    self._sig_line_s = line_s
+                    self._sig_light_id = signal.light_id
+        self._last_signal = signal
+        if signal is None:
+            return target, False
+        if self._sig_forced_go:
+            return target, False
+
+        must_stop, _reason = self._must_stop_at_signal(
+            msg, measure_path, signal, speed)
+        gap = cfg.STOP_LINE_MARGIN
+        zebra_s = _li_first_zebra_s(
+            self.static, measure_path, measure_s, signal.s_light)
+        if (zebra_s is not None
+                and abs(zebra_s - signal.s_stop_line) < 0.6):
+            gap = cfg.ZEBRA_STOP_GAP
+        s_stop = signal.s_stop_line - gap - self._half_length(msg)
+        d_stop = s_stop - measure_s
+        self._sig_last_d_stop = d_stop
+
+        # 无保护左转：停稳后红灯超过 UNPROTECTED_LEFT_WAIT 则按圆形
+        # 绿灯放行（先让行对向/横向车流）。
+        if signal.state.name == "RED":
+            if speed < 0.3 and d_stop < 1.5:
+                now_t = float(msg.scene_status.used_time)
+                if self._sig_red_since is None:
+                    self._sig_red_since = now_t
+                if "无保护左转" in self.scene_name:
+                    wait_limit = cfg.UNPROTECTED_LEFT_WAIT
+                    reason = "无保护左转圆形绿灯"
+                else:
+                    wait_limit = cfg.SIGNAL_STUCK_WAIT
+                    reason = "红灯长时间不变"
+                if now_t - self._sig_red_since >= wait_limit:
+                    peds = _li_find_pedestrians(
+                        msg, measure_path, measure_s, cfg)
+                    if not peds or peds[0].ds > 12.0:
+                        self._sig_forced_go = True
+                        self._sig_forced_until = now_t + 6.0
+                        self._sig_red_since = None
+                        self._red_commit = False
+                        self._sig_zebra_done = True
+                        print(f"[信号灯] {reason}，低速谨慎放行")
+                        return target, False
+                    self._sig_red_since = now_t
+            else:
+                self._sig_red_since = None
+        else:
+            self._sig_red_since = None
+
+        # 红灯停车承诺：红灯且距停车点 <20m 时先完成这一脚刹车，
+        # 即使到线前变绿也停稳后再走。
+        if signal.state.name == "RED" and 0.0 < d_stop < 20.0:
+            self._red_commit = True
+        if (not must_stop and signal.state.name == "GREEN"
+                and self._red_commit):
+            d_line_now = signal.s_stop_line - measure_s
+            now_t = float(msg.scene_status.used_time)
+            if speed < 0.5 and d_stop < 1.0:
+                if self._red_stopped_since is None:
+                    self._red_stopped_since = now_t
+                hold_need = 0.8 if signal.remaining > 4.0 else 0.0
+                if now_t - self._red_stopped_since >= hold_need:
+                    self._red_commit = False
+                    self._red_stopped_since = None
+                    self._sig_zebra_done = True
+                    self._sig_line_stopped_since = None
+                else:
+                    must_stop = True
+            elif d_line_now < 0.0:
+                self._red_commit = False
+                self._red_stopped_since = None
+                self._sig_zebra_done = True
+                self._sig_line_stopped_since = None
+            else:
+                self._red_stopped_since = None
+                must_stop = True
+
+        if not must_stop:
+            return target, False
+
+        d_line = signal.s_stop_line - measure_s
+        log_now = float(msg.scene_status.used_time)
+        if log_now - self._sig_log_last >= 1.0:
+            self._sig_log_last = log_now
+            print(
+                f"[信号灯] 停车 {signal.state.name} "
+                f"车头距线={d_line:+.2f}m 速度={speed:.2f}m/s "
+                f"剩余={signal.remaining:.1f}s "
+                f"停车点距={d_stop:.2f}m")
+        if d_stop < -0.3:
+            if d_line > 0.0:
+                return 0.0, True
+            return target, False
+        if d_stop <= 0.8:
+            return 0.0, True
+        required = speed * speed / (2.0 * max(d_stop, 0.1))
+        if required > cfg.DECEL:
+            return 0.0, True
+        target = min(
+            target,
+            _li_approach_speed(max(d_stop - 0.05, 0.0), cfg.DECEL),
+            1.2 * max(d_stop, 0.0) + 0.35,
+        )
+        return max(0.0, target), True
+
+    def _second_stop_constraint(self, msg, _measure_path, measure_s,
+                                speed, target):
+        """斑马线停车并绿灯起步后，在真正停止线前 0~3m 再停一次。"""
+        if self._sig_forced_go:
+            return target, False
+        if not (self._sig_two_stage and self._sig_zebra_done
+                and not self._sig_line_done
+                and self._sig_line_s is not None):
+            return target, False
+        s_stop = (self._sig_line_s - self.cfg.STOP_LINE_MARGIN
+                  - self._half_length(msg))
+        d_stop = s_stop - measure_s
+        if d_stop < -0.5:
+            self._sig_line_done = True
+            return target, False
+        now_t = float(msg.scene_status.used_time)
+        if d_stop <= 0.8 or (speed < 0.25 and d_stop < 1.0):
+            if speed < 0.25 and d_stop < 1.0:
+                if self._sig_line_stopped_since is None:
+                    self._sig_line_stopped_since = now_t
+                if now_t - self._sig_line_stopped_since >= 0.6:
+                    self._sig_line_done = True
+                    light_state = self._signal_state_by_id(
+                        msg, self._sig_light_id)
+                    if light_state == "RED":
+                        return 0.0, True
+                    return target, False
+            return 0.0, True
+        self._sig_line_stopped_since = None
+        return min(
+            target,
+            _li_approach_speed(max(d_stop - 0.05, 0.0),
+                               self.cfg.DECEL)), True
+
+    @staticmethod
+    def _signal_state_by_id(msg, light_id: str):
+        for group in getattr(msg, "traffic_light_groups", []):
+            for light in group.traffic_lights:
+                if str(getattr(light, "id", "")) == light_id:
+                    return light.straight_state.name
+        return None
+
+    def _pedestrian_constraint(self, msg, path, ego_s, target):
+        peds = _li_find_pedestrians(msg, path, ego_s, self.cfg)
+        if not peds:
+            return target, False
+        nearest = peds[0]
+        if nearest.ds > self.cfg.PEDESTRIAN_HORIZON:
+            return target, False
+        d = max(nearest.ds - 4.0, 0.0)
+        target = min(
+            target, _li_approach_speed(d, self.cfg.DECEL))
+        if nearest.ds < 5.0:
+            return 0.0, True
+        return max(0.0, target), True
+
+    def _intersection_yield(self, msg, path, measure_s, ego_s, target):
+        movement = _li_planned_movement(path, ego_s)
+        signal = self._last_signal
+        if (signal is not None and signal.state.name == "GREEN"
+                and movement != _LI_LEFT_TURN):
+            return target, False
+        cross = _li_cross_traffic_ahead(msg, path, ego_s, self.cfg)
+        if not cross:
+            return target, False
+        nearest = cross[0]
+        if nearest.ds > self.cfg.INTERSECTION_HORIZON:
+            return target, False
+        if signal is not None:
+            s_stop = (signal.s_stop_line - self.cfg.STOP_LINE_MARGIN
+                      - self._half_length(msg))
+            d_stop = s_stop - measure_s
+            if d_stop > 0.3:
+                return min(
+                    target,
+                    _li_approach_speed(d_stop - 0.05,
+                                       self.cfg.DECEL)), True
+            return 0.0, True
+        return min(target, max(0.0, nearest.ds - 6.0)), True
+
+    def _follow_constraint(self, msg, path, ego_s, speed, target,
+                           sim_now):
+        """路口内跟车/防撞（li.py 非跟随场景分支）。"""
+        leads = _li_find_leads(msg, path, ego_s, self.cfg)
+        if not leads:
+            return target, False
+        lead = leads[0]
+        raw_gap = lead.gap
+        if raw_gap < self.cfg.SAFETY_GAP:
+            return 0.0, True
+        cap = lead.speed + _li_approach_speed(
+            max(raw_gap - self.cfg.SAFETY_GAP, 0.0), self.cfg.DECEL)
+        target = min(target, cap)
+        return max(0.0, target), (
+            lead.speed < 0.3
+            and raw_gap < self.cfg.SAFETY_GAP + 2.5)
+
+    @staticmethod
+    def _half_length(msg) -> float:
+        return float(msg.main_vehicle.length) * 0.5
+
+    def _brake(self) -> VehicleControl:
+        vc = VehicleControl()
+        vc.gear = GearMode.DRIVE
+        vc.throttle = 0.0
+        vc.brake = 1.0
+        return vc
+
+    def _blinkers(self, path: LiPath, ego_s: float):
+        movement = _li_planned_movement(path, ego_s)
+        if movement == _LI_LEFT_TURN:
+            return True, False
+        if movement == _LI_RIGHT_TURN:
+            return False, True
+        return False, False
+
+    def _log(self, msg, path, ego_s, ego_d, speed, target, vc):
+        now = float(msg.scene_status.used_time)
+        if now - self._last_log < 1.0:
+            return
+        self._last_log = now
+        sig = self._last_signal
+        sig_text = sig.state.name if sig is not None else "None"
+        print(
+            f"[LI路口] {self.scene_name} speed={speed:.2f} "
+            f"target={target:.2f} signal={sig_text} "
+            f"d_stop={self._sig_last_d_stop:.1f} "
+            f"cross={ego_d:+.2f} thr={vc.throttle:.2f} "
+            f"brk={vc.brake:.2f} steer={vc.steering:+.2f}")
+
+    def step(self, msg) -> VehicleControl:
+        self._refresh_scene(msg)
+        x = float(msg.pose_gnss.pos_x)
+        y = float(msg.pose_gnss.pos_y)
+        speed = abs(float(msg.main_vehicle.speed))
+        sim_now = float(msg.scene_status.used_time)
+        path = self._select_path(msg)
+        hint = self._hint if path is self._last_path else None
+        ego_s, ego_d, idx = path.project(x, y, hint=hint)
+        self._hint = idx
+        self._last_path = path
+        if path.is_empty:
+            return self._brake()
+        measure_path = path
+        measure_s = ego_s
+        if (self._static_path is not None
+                and not self._static_path.is_empty):
+            rs, rd, ridx = self._static_path.project(
+                x, y, hint=self._route_hint)
+            if abs(rd) < 8.0:
+                self._route_hint = ridx
+                measure_path = self._static_path
+                measure_s = rs
+        self._measure_s = measure_s
+        target = self._base_speed(msg, path, ego_s, sim_now)
+        target, _ = self._signal_constraint(
+            msg, path, measure_path, measure_s, ego_s, speed, target)
+        target, _ = self._second_stop_constraint(
+            msg, measure_path, measure_s, speed, target)
+        target, _ = self._pedestrian_constraint(
+            msg, path, ego_s, target)
+        target, _ = self._intersection_yield(
+            msg, path, measure_s, ego_s, target)
+        target, _ = self._follow_constraint(
+            msg, path, ego_s, speed, target, sim_now)
+        if self._sig_forced_go and sim_now < self._sig_forced_until:
+            target = min(target, self.cfg.SIGNAL_STUCK_SPEED)
+        self._last_target = max(0.0, target)
+        if self._last_target < 0.05:
+            vc = self._brake()
+        else:
+            vc = VehicleControl()
+            vc.gear = GearMode.DRIVE
+            vc.throttle, vc.brake = self.longitudinal.command(
+                speed, self._last_target, sim_now)
+            vc.steering = self.pursuit.command(
+                msg, path, ego_s, speed,
+                cross_track=ego_d, cross_gain=0.10)
+            vc.left_blinker_on, vc.right_blinker_on = self._blinkers(
+                path, ego_s)
+        self._log(msg, path, ego_s, ego_d, speed, self._last_target, vc)
         return vc
 
 
