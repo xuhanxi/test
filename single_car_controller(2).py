@@ -170,6 +170,23 @@
         挂 PARKING 保持 5s。报告用时、倒车最高速度、压线/黄线余量、
         停车误差、保持时间、最小障碍物余量和加速度自检。
 
+    算法优化（依据 1.docx《四、算法该如何优化》）：
+        纵向控制：默认启用 PID（kp=0.2 / ki=0.01 / kd=0.05），带积分限幅
+        与微分低通；回退支路把固定前馈 B 由 0.2 降到 0.03，避免稳态超速。
+        横向控制：轨迹先做局部平滑（保留端点），再按“当前车速 × K”选前瞻
+        点；方向盘映射保持 度/45 × STEERING_GAIN(2.0)，与文档推荐一致。
+        泛化与简洁：公共工具集中在 clamp / norm_angle / PIDController /
+        smooth_trajectory；路口工具的限幅与角度归一化复用通用实现；
+        decide() 的逐状态日志分支改为 _telemetry_line() 表驱动。
+
+    场景注释约定：
+        每个模块/函数上方统一写一行
+            # [场景] 场景名称 | 任务：该模块在场景中的职责
+            # [通用] 模块名称 | 任务：该模块的通用职责
+        27 个赛题场景与控制器入口的对照见文档末尾的索引表；
+        新增场景只需在 SCENE_HINTS / SCENE_STATE / SCENE_SAW_ATTR /
+        STATE_HANDLERS / DRIVE_SCENE_TASKS 五张表各补一行。
+
     斜坡泊车评分约束（场景元素评分规则 2.24，移植自 controller6）：
         200s 内完成；压线扣 20；碰撞扣 5×v；驶入与坡道平行的车位后
         速度/加速度为 0 并保持 5s（斜坡上靠刹车防止溜车）。
@@ -219,6 +236,7 @@ logging.basicConfig(
 
 
 # ============================ 配置 ============================
+# [配置] 全部场景参数 | 任务：集中管理 27 个赛题场景的速度/限距/泊车阈值
 class Config:
     TARGET_SPEED = 15.0          # 默认巡航速度 m/s（默认限速 60km/h≈16.67，留余量）
     MAX_ACCEL = 5.0              # 加速度上限 m/s²，满足「|a|≤5」加分项
@@ -252,6 +270,18 @@ class Config:
     MIN_LOOKAHEAD = 2.0          # 最小前瞻距离 m；低速过急弯时前瞻必须小，否则切内角
     STEERING_GAIN = 2.0          # 转向增益（test.py 实测 ×2 效果更好）
     LAT_ACCEL_LIMIT = 4.0        # 弯道横向加速度上限 m/s²，越小过弯越慢越稳
+
+    # ---- 算法优化（依据 1.docx：速度 PID + 局部重规划平滑 + 前瞻选点） ----
+    USE_SPEED_PID = True          # True=启用 PID 速度环；False=退回 P+小前馈
+    SPEED_PID_KP = 0.2            # 比例增益：响应快慢，过大超调
+    SPEED_PID_KI = 0.01           # 积分增益：消除稳态误差，过大会积分饱和
+    SPEED_PID_KD = 0.05           # 微分增益：抑制超调，过大对噪声敏感
+    SPEED_PID_DT = 0.05           # 控制周期估计 s（无外部 dt 时使用）
+    SPEED_PID_I_LIMIT = 0.5       # 积分限幅，防积分饱和
+    SPEED_PID_D_ALPHA = 0.5       # 微分低通系数，0~1，越大越平滑
+    SPEED_FF_BIAS = 0.03          # P 回退支路前馈（文档建议 0~0.05，原 0.2 偏大）
+    USE_TRAJ_SMOOTHING = True     # 轨迹先局部平滑再前瞻选点，抑制画龙
+    TRAJ_SMOOTH_ALPHA = 0.35      # 平滑权重，0=不平滑，越大越平滑但入弯略滞后
     CURVE_LOOKAHEAD = 20.0       # 弯道曲率前瞻距离 m（提前多远看前方曲率）
 
     # ---- U 型弯专项 ----
@@ -318,11 +348,23 @@ class Config:
     LI_OVERTAKE_TRIGGER = 30.0        # 距前车该距离内开始超车 m
     LI_OVERTAKE_RAMP = 12.0           # 横向偏移过渡长度 m
     LI_OVERTAKE_SPEED = 8.0           # 超车过程限速 m/s
-    LI_OVERTAKE_TIGHT_RAMP = 4.0      # 贴车超车时的短过渡 m
-    LI_OVERTAKE_TIGHT_SPEED = 4.0     # 贴车超车限速 m/s
+    LI_OVERTAKE_TIGHT_RAMP = 2.5      # 贴车超车最短过渡 m（间距越近过渡越短）
+    LI_OVERTAKE_TIGHT_SPEED = 2.5     # 贴车超车限速 m/s（慢速完成横移再加速）
+    LI_OVERTAKE_MIN_TRIGGER_GAP = 7.0  # 触发超车的最小中心间距 m（低于跟车 10m）
+    LI_OVERTAKE_MIN_CLEAR_OFFSET = 2.6  # 实际横移达到该值才算离开原车道 m
+    LI_OVERTAKE_CLEAR_GAP = 8.0       # 横移完成前与前车保持的中心间距 m
+    LI_OVERTAKE_FOLLOW_DECEL = 1.5    # 横移保护使用的规划减速度 m/s²
+    LI_OVERTAKE_RETURN_BACK = 10.0    # 被超车辆至少落后该距离才允许回并 m
+    LI_OVERTAKE_LEFT_REAR_CLEAR = 20.0  # 向左变道前左后方净空检查距离 m
+    LI_OVERTAKE_LAT_FB_GAIN = 0.18    # 横移进度不足时的转向反馈增益
+    LI_OVERTAKE_LAT_FB_MAX = 0.30     # 横移反馈转向修正上限
+    LI_OVERTAKE_BODY_STOP_GAP = 0.30  # 车身矩形间距低于该值全力制动 m
+    LI_OVERTAKE_BODY_SLOW_GAP = 1.00  # 车身矩形间距低于该值立即降速 m
     LI_FOLLOW_HORIZON = 50.0          # 前车搜索距离 m
     LI_FOLLOW_LATERAL = 2.2           # 同车道横向容差 m
-    LI_FOLLOW_GAP = 6.0               # 跟车目标中心间距 m
+    LI_FOLLOW_GAP = 10.0              # 跟车目标中心间距 m
+                                      # 6m 时一旦左道暂时被占，跟到位就再也
+                                      # 没有空间横移出去；留 10m 才能随时超车。
     LI_FOLLOW_MIN_GAP = 6.0           # 跟车硬下限 m
     LI_SAFETY_GAP = 5.2               # 防撞硬间距 m
     LI_DECEL = 3.0                    # 制动规划减速度 m/s²
@@ -930,6 +972,7 @@ class Config:
 
 
 # ============================ 枚举 ============================
+# [枚举] 运行状态 | 任务：定义 21 个场景运行状态，供状态机分派
 class DriveState(Enum):
     CRUISE = auto()       # 轨迹跟踪巡航
     STOP = auto()         # 定点停车保持
@@ -954,6 +997,7 @@ class DriveState(Enum):
     CUTOUT = auto()       # 车辆切出专项控制
 
 
+# [枚举] 场景类别 | 任务：由场景名关键词归类，映射到运行状态
 class SceneKind(Enum):
     DRIVE = auto()        # 纯行驶到终点
     STOP = auto()         # 到点停车
@@ -977,6 +1021,7 @@ class SceneKind(Enum):
     CUTOUT = auto()       # 车辆切出
 
 
+# [枚举] 左侧车道超车阶段 | 任务：FOLLOW→SHIFT_LEFT→OVERTAKE→SHIFT_RIGHT→FINISH
 class OvertakePhase(Enum):
     """左侧车道超车状态机（规则 2.14，来自 controller5）。"""
     FOLLOW = auto()        # 原车道接近前车
@@ -989,6 +1034,7 @@ class OvertakePhase(Enum):
     STOPPED = auto()       # 已到达检查点，保持停车
 
 
+# [枚举] 泊车阶段 | 任务：APPROACH→ALIGN→SHIFT→REVERSE→ADJUST→HOLD
 class ParkPhase(Enum):
     """通用/异形泊车阶段（移植自 controller1）。"""
     APPROACH = auto()     # 沿车道直行接近车位（不压中间实线）
@@ -1000,7 +1046,7 @@ class ParkPhase(Enum):
     HOLD = auto()         # 到位后刹停保持 5s
 
 
-# 场景名关键词 → 场景类别。实测到真实 sub_scene_name 后按需补充。
+# [总控] 场景分类表 | 任务：场景名关键词 → 场景类别（新增场景在此补一行）
 SCENE_HINTS = {
     "紧急": SceneKind.STOP,     # 车辆紧急停止 / 紧急停车 / 紧急制动
     "停": SceneKind.STOP,       # 车辆停止
@@ -1063,30 +1109,144 @@ SCENE_HINTS = {
     "crossroads": SceneKind.CROSSROADS,
 }
 
+# [总控] 场景映射表 | 任务：场景类别 → 运行状态（新增场景只需补一行）
+SCENE_STATE = {
+    SceneKind.STOP: DriveState.STOP,
+    SceneKind.FOLLOW: DriveState.FOLLOW,
+    SceneKind.PARK: DriveState.PARK,
+    SceneKind.U_TURN: DriveState.U_TURN,
+    SceneKind.SPEED_LIMIT: DriveState.SPEED_LIMIT,
+    SceneKind.ROUNDABOUT: DriveState.ROUNDABOUT,
+    SceneKind.OVERTAKE: DriveState.OVERTAKE,
+    SceneKind.AUXILIARY: DriveState.AUXILIARY,
+    SceneKind.MERGE: DriveState.MERGE,
+    SceneKind.CUTOUT: DriveState.CUTOUT,
+    SceneKind.HILL_PARK: DriveState.HILL_PARK,
+    SceneKind.T_JUNCTION: DriveState.T_JUNCTION,
+    SceneKind.CROSSROADS: DriveState.CROSSROADS,
+    SceneKind.UNPROTECTED_LEFT: DriveState.UNPROTECTED_LEFT,
+    SceneKind.PEDESTRIAN_RIGHT_TURN: DriveState.PEDESTRIAN_RIGHT_TURN,
+    SceneKind.VERTICAL_PARK: DriveState.VERTICAL_PARK,
+    SceneKind.PARALLEL_PARK: DriveState.PARALLEL_PARK,
+    SceneKind.SLOPE_PARK: DriveState.SLOPE_PARK,
+}
+
+# [总控] 场景标志表 | 任务：场景类别 → 「已进入该场景」标志，供报告自检使用
+SCENE_SAW_ATTR = {
+    SceneKind.U_TURN: "_saw_u_turn",
+    SceneKind.SPEED_LIMIT: "_saw_speed_limit",
+    SceneKind.ROUNDABOUT: "_saw_roundabout",
+    SceneKind.OVERTAKE: "_saw_overtake",
+    SceneKind.AUXILIARY: "_saw_auxiliary",
+    SceneKind.MERGE: "_saw_merge",
+    SceneKind.CUTOUT: "_saw_cutout",
+    SceneKind.HILL_PARK: "_saw_hill_park",
+    SceneKind.T_JUNCTION: "_saw_t_junction",
+    SceneKind.CROSSROADS: "_saw_crossroads",
+    SceneKind.UNPROTECTED_LEFT: "_saw_unprotected_left",
+    SceneKind.PEDESTRIAN_RIGHT_TURN: "_saw_ped_right",
+    SceneKind.VERTICAL_PARK: "_saw_vertical_park",
+    SceneKind.PARALLEL_PARK: "_saw_parallel_park",
+    SceneKind.SLOPE_PARK: "_saw_slope_park",
+    SceneKind.HOLD_GAP: "_saw_green_hold",
+}
+
+# [总控] 分派表 | 任务：运行状态 → 控制函数名（新增状态只需补一行）
+STATE_HANDLERS = {
+    DriveState.CRUISE: "_control_cruise",
+    DriveState.STOP: "_control_stop",
+    DriveState.FOLLOW: "_control_follow",
+    DriveState.WAIT_LIGHT: "_control_wait_light",
+    DriveState.WAIT_GAP: "_control_wait_light",
+    DriveState.PARK: "_control_park",
+    DriveState.U_TURN: "_control_u_turn",
+    DriveState.SPEED_LIMIT: "_control_speed_limit",
+    DriveState.ROUNDABOUT: "_control_roundabout",
+    DriveState.OVERTAKE: "_control_overtake5",
+    DriveState.AUXILIARY: "_control_auxiliary",
+    DriveState.MERGE: "_control_merge",
+    DriveState.CUTOUT: "_control_cutout",
+    DriveState.HILL_PARK: "_control_hill_park",
+    DriveState.T_JUNCTION: "_control_t_junction",
+    DriveState.CROSSROADS: "_li_control",
+    DriveState.UNPROTECTED_LEFT: "_li_control",
+    DriveState.PEDESTRIAN_RIGHT_TURN: "_control_ped_right_turn",
+    DriveState.VERTICAL_PARK: "_control_park",
+    DriveState.PARALLEL_PARK: "_control_park_lane",
+    DriveState.SLOPE_PARK: "_control_park",
+}
+
+# [总控] DRIVE 细分表 | 任务：场景名关键词 → 专项控制函数；未命中走通用轨迹跟踪
+DRIVE_SCENE_TASKS = (
+    # 车辆直行（2.1）：12m/s 优化速度曲线 + 终点不刹停
+    (("直行", "直线", "straight"), "_control_straight"),
+    # 直角转弯（2.5）：3m 半径低速短前瞻，抑制切内角压线
+    (("直角", "right angle", "right-angle"), "_control_right_angle"),
+    # 车辆变道（2.11）：静态障碍避让 + 终点相邻车道偏移
+    (("变道", "lane change", "lane-change"), "_control_lane_change"),
+    # 复杂路况超车（2.15）：左侧偏移超车 + 跟车防撞
+    (("复杂路况", "complex overtake", "complex-overtake"), "_control_li_overtake"),
+)
+
+# 27 个赛题场景 → 控制器入口（快速查找用；各控制器上方也有对应注释）：
+#   [场景] 车辆直行       | 任务：_control_straight
+#   [场景] 车辆停止       | 任务：_control_stop
+#   [场景] 车辆跟随       | 任务：_control_follow
+#   [场景] 车辆紧急停止   | 任务：_control_stop / _control_follow（按“紧急”关键词分类）
+#   [场景] 直角转弯       | 任务：_control_right_angle
+#   [场景] U 型弯         | 任务：_control_u_turn
+#   [场景] 连续转弯       | 任务：_control_cruise（通用轨迹跟踪）
+#   [场景] 环形转弯       | 任务：_control_cruise（通用轨迹跟踪）
+#   [场景] 限速行驶       | 任务：_control_speed_limit
+#   [场景] 匝道行驶       | 任务：_control_cruise（通用轨迹跟踪）
+#   [场景] 车辆变道       | 任务：_control_lane_change
+#   [场景] 辅路驶入、驶出 | 任务：_control_auxiliary
+#   [场景] 环岛驶入、驶出 | 任务：_control_roundabout
+#   [场景] 左侧车道超车   | 任务：_control_overtake5
+#   [场景] 复杂路况超车   | 任务：_control_li_overtake
+#   [场景] 上下坡驻车     | 任务：_control_hill_park
+#   [场景] 丁字路口通行   | 任务：_control_t_junction
+#   [场景] 十字路口通行   | 任务：_li_control（li.py 路口管线）
+#   [场景] 无保护左转     | 任务：_li_control（li.py 路口管线）
+#   [场景] 有行人右转     | 任务：_control_ped_right_turn
+#   [场景] 垂直车道泊车   | 任务：_control_park -> _control_park_vertical
+#   [场景] 平行车道泊车   | 任务：_control_park_lane
+#   [场景] 异形车道泊车   | 任务：_control_park -> _control_park_vertical（斜列分支）
+#   [场景] 斜坡泊车       | 任务：_control_park -> _control_park_parallel
+#   [场景] 绿灯禁行       | 任务：_control_green_hold_cruise / _update_green_hold_state
+#   [场景] 车辆汇入       | 任务：_control_merge
+#   [场景] 车辆切出       | 任务：_control_cutout
+
 
 # ============================ 工具函数 ============================
+# [通用] 位姿工具 | 任务：从 SimCarMsg 提取自车三维位置
 def ego_pos(msg: SimCarMsg) -> Vector3:
     return Vector3(msg.pose_gnss.pos_x, msg.pose_gnss.pos_y, msg.pose_gnss.pos_z)
 
 
+# [通用] 位姿工具 | 任务：提取自车航向角（弧度，与推荐轨迹坐标系对齐）
 def ego_yaw_rad(msg: SimCarMsg) -> float:
     """自车航向角（弧度）。ori_z 为欧拉角 Z（度），负号与推荐轨迹坐标系对齐。"""
     return -math.radians(msg.pose_gnss.ori_z)
 
 
+# [工具] 几何工具 | 任务：计算两点平面距离
 def distance_2d(a: Vector3, b: Vector3) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
 
 
+# [工具] 角度工具 | 任务：把角度归一化到 [-π, π]
 def norm_angle(rad: float) -> float:
     """把角度归一化到 [-π, π]。"""
     return (rad + math.pi) % (2 * math.pi) - math.pi
 
 
+# [工具] 数值工具 | 任务：把数值限制在上下界内
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+# [通用] 轨迹投影 | 任务：把自车投影到推荐轨迹最近线段，输出横向误差与路径航向
 def closest_segment_projection(
     trajectory: list[Vector3], pos: Vector3
 ) -> tuple[int, float, Vector3, float, float]:
@@ -1134,6 +1294,7 @@ def closest_segment_projection(
     return best_i, best_t, best_proj, best_cross, best_yaw
 
 
+# [通用] 轨迹取点 | 任务：从投影点沿折线弧长前进指定距离取前瞻点
 def point_along_trajectory(
     trajectory: list[Vector3], seg_idx: int, seg_t: float, distance: float
 ) -> Vector3:
@@ -1176,19 +1337,88 @@ def point_along_trajectory(
     return trajectory[-1]
 
 
-def speed_control(current: float, target: float, cfg: Config) -> tuple[float, float]:
-    """速度 P 控制 + 前馈，返回 (throttle, brake)。
+# [通用] 速度 PID | 任务：kp/ki/kd 速度环，带积分限幅与微分低通，供全部场景复用
+class PIDController:
+    """增量无关的位置式 PID：error = target - current。"""
 
-    U 型弯在调用侧额外做目标速度 rate-limit、油门/刹车限幅和实测加速度
-    保护，确保 |a| ≤ 5m/s² 的加分项不被破掉。
-    """
-    K, B = 0.2, 0.2
-    accel = (target - current) * K + B
+    def __init__(self, kp: float, ki: float, kd: float,
+                 i_limit: float = 1.0, d_alpha: float = 1.0):
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.i_limit = i_limit
+        self.d_alpha = d_alpha
+        self.reset()
+
+    # [通用] 速度 PID | 任务：清空积分、微分与前一次误差
+    def reset(self) -> None:
+        self.integral = 0.0
+        self._prev_error = 0.0
+        self._d_filtered = 0.0
+
+    # [通用] 速度 PID | 任务：根据速度误差计算加速度指令
+    def update(self, error: float, dt: float) -> float:
+        dt = max(dt, 1e-3)
+        self.integral = clamp(self.integral + error * dt,
+                              -self.i_limit, self.i_limit)
+        raw_d = (error - self._prev_error) / dt
+        self._d_filtered = (self.d_alpha * raw_d
+                            + (1.0 - self.d_alpha) * self._d_filtered)
+        self._prev_error = error
+        return self.kp * error + self.ki * self.integral + self.kd * self._d_filtered
+
+
+# [通用] 速度 PID 实例 | 任务：模块级单例，场景切换时由 reset_speed_pid 复位
+_speed_pid = PIDController(
+    Config.SPEED_PID_KP, Config.SPEED_PID_KI, Config.SPEED_PID_KD,
+    Config.SPEED_PID_I_LIMIT, Config.SPEED_PID_D_ALPHA,
+)
+_speed_pid_last = time.monotonic()
+
+
+# [通用] 速度 PID 复位 | 任务：每个场景开始时清空积分与微分状态
+def reset_speed_pid() -> None:
+    global _speed_pid_last
+    _speed_pid.reset()
+    _speed_pid_last = time.monotonic()
+
+
+# [通用] 轨迹平滑 | 任务：局部重规划，保留端点、平滑中间点，抑制画龙
+def smooth_trajectory(points: list[Vector3], alpha: float = 0.35) -> list[Vector3]:
+    """三点移动平均式平滑；alpha=0 时原样返回，端点始终不动。"""
+    if len(points) < 3 or alpha <= 0.0:
+        return points
+    out = [points[0]]
+    for i in range(1, len(points) - 1):
+        p, a, b = points[i], points[i - 1], points[i + 1]
+        out.append(Vector3(
+            (1.0 - alpha) * p.x + 0.5 * alpha * (a.x + b.x),
+            (1.0 - alpha) * p.y + 0.5 * alpha * (a.y + b.y),
+            (1.0 - alpha) * p.z + 0.5 * alpha * (a.z + b.z),
+        ))
+    out.append(points[-1])
+    return out
+
+
+# [通用] 纵向控制 | 任务：PID 速度环（可回退 P+小前馈），输出油门/刹车
+def speed_control(current: float, target: float, cfg: Config) -> tuple[float, float]:
+    """按 Word 文档建议优先用 PID；回退支路的固定前馈降到 0.03。"""
+    global _speed_pid_last
+    if getattr(cfg, "USE_SPEED_PID", False):
+        now = time.monotonic()
+        dt = clamp(now - _speed_pid_last, 1.0 / 120.0, 0.2)
+        _speed_pid_last = now
+        # 现场调参时配置可能变化，逐帧同步增益
+        _speed_pid.kp, _speed_pid.ki, _speed_pid.kd = (
+            cfg.SPEED_PID_KP, cfg.SPEED_PID_KI, cfg.SPEED_PID_KD)
+        accel = _speed_pid.update(target - current, dt)
+    else:
+        accel = (target - current) * 0.2 + cfg.SPEED_FF_BIAS
+    accel = clamp(accel, -1.0, 1.0)
     if accel > 0:
-        return min(accel, 1.0), 0.0
+        return accel, 0.0
     return 0.0, min(-accel * 0.5, 1.0)
 
 
+# [通用] 横向控制 | 任务：纯追踪转向，支持横向偏移，供变道/超车复用
 def steering_control(pos: Vector3, yaw: float, speed: float,
                      trajectory: list[Vector3], cfg: Config,
                      lookahead: float | None = None,
@@ -1201,6 +1431,10 @@ def steering_control(pos: Vector3, yaw: float, speed: float,
     """
     if not trajectory or len(trajectory) < 2:
         return 0.0
+
+    # Word 文档建议：先用局部重规划平滑轨迹，再按当前车速选前瞻点
+    if getattr(cfg, "USE_TRAJ_SMOOTHING", False):
+        trajectory = smooth_trajectory(trajectory, cfg.TRAJ_SMOOTH_ALPHA)
 
     if lookahead is None:
         lookahead = max(cfg.LOOKAHEAD_K * speed, cfg.MIN_LOOKAHEAD)
@@ -1220,6 +1454,7 @@ def steering_control(pos: Vector3, yaw: float, speed: float,
     return clamp(steering, -1.0, 1.0)
 
 
+# [通用] 感知 | 任务：搜索正前方同车道最近的前车
 def find_front_vehicle(msg: SimCarMsg, pos: Vector3, yaw: float,
                        cfg: Config):
     """找正前方大致同车道的最近车辆障碍物。返回 ObstacleInfo 或 None。"""
@@ -1246,6 +1481,7 @@ def find_front_vehicle(msg: SimCarMsg, pos: Vector3, yaw: float,
     return best
 
 
+# [通用] 停止线 | 任务：计算自车到最近停止线点的距离
 def nearest_stop_line_dist(static: SceneStaticData, pos: Vector3) -> float:
     """返回自车到最近停止线点的距离（简化：遍历所有 road.stop_line）。"""
     best = float("inf")
@@ -1257,6 +1493,7 @@ def nearest_stop_line_dist(static: SceneStaticData, pos: Vector3) -> float:
     return best
 
 
+# [工具] 轨迹工具 | 任务：返回轨迹上离自车最近的离散点下标
 def closest_point_index(traj: list[Vector3], pos: Vector3) -> int:
     """返回轨迹上离 pos 最近的点的下标。"""
     best, best_d = 0, float("inf")
@@ -1267,6 +1504,7 @@ def closest_point_index(traj: list[Vector3], pos: Vector3) -> int:
     return best
 
 
+# [通用] 曲率估计 | 任务：三点外接圆法估算前方路段最大曲率
 def max_curvature_ahead(traj: list[Vector3], start_idx: int,
                         ahead_dist: float) -> float:
     """估算轨迹上前方 ahead_dist 米内的最大曲率（=1/转弯半径）。
@@ -1294,19 +1532,42 @@ def max_curvature_ahead(traj: list[Vector3], start_idx: int,
     return max_curv
 
 
+# [通用] 弯道限速 | 任务：v=min(基速, sqrt(a_lat/κ))，供连续转弯/环岛/匝道复用
+def curvature_speed_limit(traj: list[Vector3], pos: Vector3,
+                          base_speed: float, lat_accel: float,
+                          lookahead: float,
+                          min_curv: float = 1e-4
+                          ) -> tuple[float, float]:
+    """通用弯道限速：v = min(base, sqrt(a_lat / κ))。
+
+    返回 ``(target_speed, cross_track)``。所有直行/转弯/环岛/辅路/汇入/
+    切出场景都复用这一处曲率限速，避免每个场景各写一遍相同的
+    “投影 + 最大曲率 + sqrt”逻辑。轨迹为空或过短时返回 base 和 0。
+    """
+    if not traj or len(traj) < 3:
+        return base_speed, 0.0
+    i, _, _, cross, _ = closest_segment_projection(traj, pos)
+    curv = max_curvature_ahead(traj, i, lookahead)
+    if curv > min_curv:
+        base_speed = min(base_speed, math.sqrt(lat_accel / curv))
+    return base_speed, cross
+
+
 # ==================== 无保护左转工具（移植自 controller3） ====================
-# 可能与本车发生碰撞的动态障碍物类型（对手车）
+# [通用] 碰撞目标类型 | 任务：判定可能与本车碰撞的机动车障碍物类型
 VEHICLE_TYPES = {
     ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
     ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
 }
 
 
+# [通用] 碰撞预测 | 任务：用车身对角线的一半估计包围圆半径
 def _circle_radius(length: float, width: float) -> float:
     """用包围圆近似车身，半径取对角线的一半。"""
     return 0.5 * math.hypot(length, width)
 
 
+# [无保护左转] 碰撞预测 | 任务：匀速圆模型求解与对手车的最早碰撞时刻 TTC
 def predict_collision(msg: SimCarMsg, cfg: Config,
                       horizon: float | None = None,
                       ego_speed_override: float | None = None,
@@ -1381,6 +1642,7 @@ def predict_collision(msg: SimCarMsg, cfg: Config,
     return best_ob, best_ttc
 
 
+# [通用] 停止线 | 任务：返回最近停止线点、距离与前进方向
 def nearest_stop_line_info(static: SceneStaticData, pos: Vector3, yaw: float,
                            road_id: str | None = None,
                            lateral_tol: float | None = None,
@@ -1423,6 +1685,7 @@ def nearest_stop_line_info(static: SceneStaticData, pos: Vector3, yaw: float,
     return best_dist, best_forward
 
 
+# [通用] 车道工具 | 任务：沿车道中心线取前瞻点（历史接口，当前未调用）
 def lane_lookahead_point(pts, seg_idx: int, t: float, lookahead: float):
     """沿车道中心线向前取 lookahead 米处的点。"""
     ax, ay = pts[seg_idx]
@@ -1446,6 +1709,7 @@ def lane_lookahead_point(pts, seg_idx: int, t: float, lookahead: float):
     return pts[-1]
 
 
+# [通用] 车道匹配 | 任务：按位置和航向匹配最近车道中心线
 def nearest_lane_match(pos: Vector3, yaw: float, lanes):
     """找自车所在车道中心线。
 
@@ -1485,6 +1749,7 @@ def nearest_lane_match(pos: Vector3, yaw: float, lanes):
     return best
 
 
+# [十字路口通行] 信号灯 | 任务：筛选与本车道路方向匹配的信号灯
 def relevant_light(msg: SimCarMsg, pos: Vector3, yaw: float,
                    cfg: Config, ego_road_id: str | None = None,
                    require_road: bool = False,
@@ -1527,6 +1792,7 @@ def relevant_light(msg: SimCarMsg, pos: Vector3, yaw: float,
     return best
 
 
+# [无保护左转] 备用路径 | 任务：三次 Bézier 生成推荐轨迹缺失时的左转路径
 def cubic_bezier_path(p0, p1, p2, p3, steps: int = 36):
     """三次贝塞尔曲线采样点（无保护左转备用路径）。"""
     out = []
@@ -1541,6 +1807,7 @@ def cubic_bezier_path(p0, p1, p2, p3, steps: int = 36):
     return out
 
 
+# [通用] 路径工具 | 任务：计算折线累计弧长
 def path_arc_lengths(pts):
     """折线各采样点的累计弧长。"""
     lengths = [0.0]
@@ -1551,6 +1818,7 @@ def path_arc_lengths(pts):
 
 
 # ---------- 左侧车道超车辅助（移植自 controller5） ----------
+# [左侧车道超车] 路径工具 | 任务：计算超车参考线累计弧长
 def arc_lengths5(traj: list[Vector3]) -> list[float]:
     """Vector3 轨迹每个点的累计弧长。"""
     cum = [0.0]
@@ -1560,6 +1828,7 @@ def arc_lengths5(traj: list[Vector3]) -> list[float]:
     return cum
 
 
+# [无保护左转] 路径工具 | 任务：把归一化进度映射为平滑加减速曲线
 def smootherstep01(t: float) -> float:
     """0~1 五次平滑过渡，两端一、二阶导为 0。"""
     t = max(0.0, min(1.0, t))
@@ -1567,6 +1836,7 @@ def smootherstep01(t: float) -> float:
 
 
 # ---------- 车辆变道辅助（移植自 li.py） ----------
+# [车辆变道] 静态避障 | 任务：找出路径上的锥桶/水马/施工物等静态障碍
 def find_static_blockers(
     msg: SimCarMsg, cfg: Config
 ) -> list[tuple]:
@@ -1601,6 +1871,7 @@ def find_static_blockers(
     return result
 
 
+# [车辆变道] 轨迹偏移 | 任务：把参考轨迹整体横向平移，生成绕障/变道参考线
 def offset_trajectory_lateral(
     traj: list[Vector3], start_s: float, end_s: float,
     offset: float, ramp: float = 10.0,
@@ -1621,6 +1892,7 @@ def offset_trajectory_lateral(
     if end - start < 0.5:
         return traj
 
+    # [车辆变道] 轨迹偏移 | 任务：按累计弧长在偏移参考线上插值取点
     def point_at(s: float) -> Vector3:
         if s <= 0.0:
             return traj[0]
@@ -1637,6 +1909,7 @@ def offset_trajectory_lateral(
                                a.y + (b.y - a.y) * r, a.z)
         return traj[-1]
 
+    # [车辆变道] 轨迹偏移 | 任务：取偏移参考线在给定弧长处的切向角
     def heading_at(s: float) -> float:
         p0 = point_at(max(0.0, s - 0.5))
         p1 = point_at(min(total, s + 0.5))
@@ -1675,11 +1948,13 @@ def offset_trajectory_lateral(
 
 
 # ---------- 复杂路况超车辅助（移植自 li.py） ----------
+# [复杂路况超车] 前车数据 | 任务：描述投影到自车路径上的前车及其间距
 class LiLead:
     """li.py 跟车/超车使用的前车信息。"""
 
     __slots__ = ("obstacle", "ds", "d", "gap", "speed")
 
+    # [复杂路况超车] 前车数据 | 任务：记录前车障碍物、弧长、横向偏移与间距
     def __init__(self, obstacle, ds: float, d: float, gap: float,
                  speed: float):
         self.obstacle = obstacle
@@ -1689,31 +1964,51 @@ class LiLead:
         self.speed = speed    # 前车速度 m/s
 
 
+# [复杂路况超车] 安全速度 | 任务：按跟车间距和减速度计算接近限速
 def li_approach_speed(distance: float, decel: float,
                       floor: float = 0.0) -> float:
     """按 v=sqrt(2·a·d) 计算能在距离内停住的速度上限（li.py）。"""
     return max(floor, math.sqrt(2.0 * max(decel, 0.1) * max(distance, 0.0)))
 
 
+# [复杂路况超车] 前车搜索 | 任务：在推荐轨迹上找同路径前车与行人
 def find_li_leads(msg: SimCarMsg, cfg: Config,
-                  ref_yaw: float | None = None) -> list[LiLead]:
-    """按参考航向找正前方同车道车辆（移植自 li.py find_leads）。
+                  ref_yaw: float | None = None,
+                  route: list[Vector3] | None = None,
+                  cum: list[float] | None = None,
+                  ego_s: float | None = None,
+                  ego_d: float = 0.0) -> list[LiLead]:
+    """找正前方同车道车辆（移植自 li.py find_leads）。
+
+    优先用道路弧长坐标（route/cum/ego_s/ego_d）判断「前方 / 同车道」：
+    弯道上按车头方向的直线投影会把同车道前车算到侧向，导致漏检或
+    误判；没有路线数据时退回按参考航向的直线投影。
 
     ref_yaw 用静态路线切线（车道方向）时，车头偏摆也不会把正前方
-    前车算到侧向；超车横向偏移判断仍用自车航向。
+    前车算到侧向。
     """
     x0 = float(msg.pose_gnss.pos_x)
     y0 = float(msg.pose_gnss.pos_y)
-    yaw = ego_yaw_rad(msg) if ref_yaw is None else ref_yaw
-    cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+    use_route = (route is not None and cum is not None
+                 and ego_s is not None and len(route) >= 2)
+    if not use_route:
+        yaw = ego_yaw_rad(msg) if ref_yaw is None else ref_yaw
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
     leads: list[LiLead] = []
     for ob in msg.obstacles:
         if ob.type not in VEHICLE_TYPES and ob.type != ObstacleType.DYNAMIC:
             continue
         dx = float(ob.pos_x) - x0
         dy = float(ob.pos_y) - y0
-        forward = dx * cos_y + dy * sin_y
-        side = -dx * sin_y + dy * cos_y
+        if use_route:
+            os_, od_ = project_signed_on_polyline(
+                route, cum,
+                Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
+            forward = os_ - ego_s
+            side = od_ - ego_d
+        else:
+            forward = dx * cos_y + dy * sin_y
+            side = -dx * sin_y + dy * cos_y
         if forward < 0.2 or forward > cfg.LI_FOLLOW_HORIZON:
             continue
         if abs(side) > cfg.LI_FOLLOW_LATERAL:
@@ -1728,6 +2023,7 @@ def find_li_leads(msg: SimCarMsg, cfg: Config,
     return leads
 
 
+# [复杂路况超车] 轨迹投影 | 任务：把点投影到折线并返回有符号弧长
 def project_signed_on_polyline(traj: list[Vector3], cum: list[float],
                                point: Vector3) -> tuple[float, float]:
     """点投影到折线，返回 (弧长 s, 带符号横向 d)；d 左正右负。"""
@@ -1739,6 +2035,7 @@ def project_signed_on_polyline(traj: list[Vector3], cum: list[float],
     return s, cross
 
 
+# [复杂路况超车] 横向误差 | 任务：计算相对参考路径的横向偏差
 def cross_track_error(traj: list[Vector3],
                       pos: Vector3) -> tuple[float, int]:
     """自车相对轨迹的带符号横向偏差（正值=轨迹左侧）及最近点下标。"""
@@ -1754,6 +2051,7 @@ def cross_track_error(traj: list[Vector3],
     return tx * dy - ty * dx, idx
 
 
+# [复杂路况超车] 轨迹投影 | 任务：返回自车在推荐轨迹上的弧长与横向误差
 def project_on_trajectory(traj: list[Vector3], cum: list[float],
                           p: Vector3) -> tuple[float, float]:
     """把点投影到轨迹折线，返回 (最近点弧长, 横向距离)。"""
@@ -1773,6 +2071,7 @@ def project_on_trajectory(traj: list[Vector3], cum: list[float],
     return best_arc, best_lat
 
 
+# [左侧车道超车] 横向控制 | 任务：曲率式纯追踪 κ=2·sin(-e)/d，按车速自适应当前视距离
 def steering_control5(pos: Vector3, yaw: float, speed: float,
                       trajectory: list[Vector3], cfg: Config,
                       steer_gain: float | None = None,
@@ -1823,16 +2122,14 @@ def steering_control5(pos: Vector3, yaw: float, speed: float,
     return max(-1.0, min(1.0, steering))
 
 
+# [左侧车道超车] 纵向控制 | 任务：无前馈精确速度环 P 控制
 def tracking_speed_control5(current: float, target: float,
                             cfg: Config) -> tuple[float, float]:
-    """精确速度环：不带常值前馈的 P 控制。"""
-    accel = (target - current) * cfg.KP_SPEED
-    if accel > 0:
-        return min(accel, 1.0), 0.0
-    brake = min(-accel * 0.5, 1.0)
-    return 0.0, min(brake, cfg.MAX_ACCEL / cfg.A_FULL_BRAKE)
+    """精确速度环（超车控制器接口）：直接复用通用实现，行为完全一致。"""
+    return tracking_speed_control(current, target, cfg)
 
 
+# [泊车] 路径校核 | 任务：计算折线最大曲率，用于倒车路径可行性筛选
 def polyline_max_curvature(pts, closed: bool = False) -> float:
     """折线的最大曲率 1/m（三点外接圆曲率）。"""
     n = len(pts)
@@ -1855,6 +2152,7 @@ def polyline_max_curvature(pts, closed: bool = False) -> float:
     return kmax
 
 
+# [泊车] 路径投影 | 任务：返回点在路径上的最近弧长 s 与距离
 def closest_s_on_path(pts, lengths, pos):
     """点在路径上的最近点弧长 s 及距离。"""
     best_s, best_d2 = 0.0, float("inf")
@@ -1875,6 +2173,7 @@ def closest_s_on_path(pts, lengths, pos):
     return best_s, math.sqrt(best_d2)
 
 
+# [泊车] 路径取点 | 任务：按累计弧长在折线路径上插值取点
 def point_at_s(pts, lengths, s):
     """按累计弧长取路径上的点。"""
     if s <= 0.0:
@@ -1893,6 +2192,7 @@ def point_at_s(pts, lengths, s):
     return pts[-1]
 
 
+# [通用] 禁压线类型 | 任务：定义参与压线判定的实线/边线类别
 FORBIDDEN_LINE_TYPES = {
     LineType.SOLID_LINE,   # 单实线 / 双黄实线
     LineType.SIDE_LINE,    # 道路边沿线
@@ -1900,6 +2200,7 @@ FORBIDDEN_LINE_TYPES = {
 }
 
 
+# [泊车] 几何工具 | 任务：点到线段的平方距离
 def point_segment_distance_sq(
     px: float, py: float, ax: float, ay: float, bx: float, by: float
 ) -> float:
@@ -1907,6 +2208,7 @@ def point_segment_distance_sq(
     return point_segment_closest(px, py, ax, ay, bx, by)[0]
 
 
+# [泊车] 几何工具 | 任务：求点到线段的最近点
 def point_segment_closest(
     px: float, py: float, ax: float, ay: float, bx: float, by: float
 ) -> tuple[float, float, float]:
@@ -1921,6 +2223,7 @@ def point_segment_closest(
     return (px - qx) ** 2 + (py - qy) ** 2, qx, qy
 
 
+# [泊车] 车身矩形 | 任务：按中心位姿和半长半宽计算车身四角
 def rect_corners(cx: float, cy: float, hx: float, hy: float,
                  half_len: float, half_wid: float):
     """返回以 (cx,cy) 为中心、朝向 (hx,hy) 的矩形四个角点。"""
@@ -1937,11 +2240,13 @@ def rect_corners(cx: float, cy: float, hx: float, hy: float,
 
 
 # ---------- 通用/异形泊车辅助（移植自 controller1） ----------
+# [泊车] 车位感知 | 任务：从场景数据读取可用停车位
 def parking_slots(msg: SimCarMsg):
     """当前帧可用的停车位（ObstacleType.PARKING_SLOT）。"""
     return [ob for ob in msg.obstacles if ob.type == ObstacleType.PARKING_SLOT]
 
 
+# [泊车] 路径投影 | 任务：把点投影到折线并返回参数化坐标
 def polyline_project(point, pts):
     """把点投影到折线上。
 
@@ -1968,6 +2273,7 @@ def polyline_project(point, pts):
     return best
 
 
+# [泊车] 碰撞检测 | 任务：点到车身矩形的距离
 def point_rect_distance(point, cx: float, cy: float, hx: float, hy: float,
                         half_len: float, half_wid: float) -> float:
     """点到矩形的最近距离（点在矩形内时为 0）。"""
@@ -1979,6 +2285,7 @@ def point_rect_distance(point, cx: float, cy: float, hx: float, hy: float,
     return math.hypot(ex, ey)
 
 
+# [泊车] 碰撞检测 | 任务：两个车身矩形之间的最近距离
 def rect_distance(c1, h1, half_len1: float, half_wid1: float,
                   c2, h2, half_len2: float, half_wid2: float) -> float:
     """两个（凸）矩形之间的最近距离；相交时返回 0。
@@ -2004,6 +2311,7 @@ def rect_distance(c1, h1, half_len1: float, half_wid1: float,
     return best
 
 
+# [通用] 车道线匹配 | 任务：按位置和航向匹配最近车道边界线
 def nearest_border_match(pos: Vector3, yaw: float, borders,
                          max_dist: float = 8.0):
     """找自车附近、与行驶方向基本一致的实线边界（如中间黄实线）。
@@ -2046,6 +2354,7 @@ def nearest_border_match(pos: Vector3, yaw: float, borders,
     return best
 
 
+# [通用] 禁压线索引 | 任务：网格索引单实线/双黄线/边线，实时查询车身边缘余量
 class LineIndex:
     """禁压线线段的空间网格索引。
 
@@ -2053,6 +2362,7 @@ class LineIndex:
     用网格把每帧的最近线查询限制在自车附近，避免遍历整张地图。
     """
 
+    # [通用] 禁压线索引 | 任务：抽取单实线/双黄线/边线段并建立空间网格
     def __init__(self, static: SceneStaticData | None, cell_size: float = 8.0):
         self.cell_size = max(1.0, cell_size)
         self.segments: list[tuple[float, float, float, float]] = []
@@ -2078,6 +2388,7 @@ class LineIndex:
                         self.segments.append((a.x, a.y, b.x, b.y))
                         self._insert(idx, a.x, a.y, b.x, b.y)
 
+    # [通用] 禁压线索引 | 任务：把线段登记到覆盖的所有网格单元
     def _insert(self, idx: int, ax: float, ay: float, bx: float, by: float):
         cs = self.cell_size
         x0 = int(math.floor(min(ax, bx) / cs))
@@ -2088,6 +2399,7 @@ class LineIndex:
             for gy in range(y0, y1 + 1):
                 self.grid.setdefault((gx, gy), []).append(idx)
 
+    # [通用] 禁压线索引 | 任务：查询最近禁压线段，返回距离与最近点
     def nearest_with_point(
         self, pos: Vector3, max_dist: float = 12.0
     ) -> tuple[float, float, float]:
@@ -2119,11 +2431,13 @@ class LineIndex:
             return float("inf"), pos.x, pos.y
         return math.sqrt(best_d2), best_qx, best_qy
 
+    # [通用] 禁压线索引 | 任务：返回自车到最近禁压线线段的距离
     def nearest(self, pos: Vector3, max_dist: float = 12.0) -> float:
         """返回自车中心到最近禁压线线段的距离；附近没有线时返回 inf。"""
         return self.nearest_with_point(pos, max_dist)[0]
 
 
+# [通用] 信号灯 | 任务：返回前方可能要求停车的红灯/黄灯
 def relevant_red_light(msg: SimCarMsg, pos: Vector3, yaw: float,
                        cfg: Config):
     """找「前方、且在减速距离内、直行为红灯」的交通灯。返回 TrafficLightInfo 或 None。
@@ -2148,6 +2462,7 @@ def relevant_red_light(msg: SimCarMsg, pos: Vector3, yaw: float,
     return best
 
 
+# [绿灯禁行] 出口检测 | 任务：判断路口出口是否被排队车辆阻塞
 def downstream_blocked(msg: SimCarMsg, pos: Vector3, yaw: float,
                        stop_line_front_dist: float, half_len: float,
                        cfg: Config) -> bool:
@@ -2188,6 +2503,7 @@ def downstream_blocked(msg: SimCarMsg, pos: Vector3, yaw: float,
 
 
 # ============================ 控制器 ============================
+# [泊车] 障碍物类型 | 任务：定义泊车碰撞检测需要纳入的车辆/静态/动态障碍物
 PARK_VEHICLE_TYPES = {
     ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
     ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
@@ -2195,67 +2511,20 @@ PARK_VEHICLE_TYPES = {
 }
 
 
+# [通用] 横向控制（历史版本）| 任务：与 steering_control5 等价的曲率纯追踪
 def steering_control7(pos: Vector3, yaw: float, speed: float,
                      trajectory: list[Vector3], cfg: Config,
                      steer_gain: float | None = None,
                      lookahead: float | None = None) -> float:
-    """纯追踪（Pure Pursuit）转向，返回 steering ∈ [-1, 1]。
+    """曲率纯追踪（historical 接口）：与 steering_control5 完全等价。
 
-    两点改进：
-    1. 前瞻点按「路径弧长」从最近点向前找，而不是遍历全表取第一个距离超限
-       的点。U 型弯两条腿靠近时，按直线距离可能选到回头路上的点，方向盘会
-       突然打反；按弧长取点也不会再选中车后的旧轨迹点。
-    2. 曲率指令 κ = 2·sinα/d，与车速无关。旧公式 steering ∝ α 会让转向量
-       随前瞻距离（即车速）缩放，低速过弯转向不足、高速转向过度。
+    保留该名字供旧调用点使用，避免两处曲率纯追踪实现各自漂移。
     """
-    if not trajectory:
-        return 0.0
-    if lookahead is None:
-        lookahead = max(cfg.LOOKAHEAD_K * speed, cfg.MIN_LOOKAHEAD)
-    lookahead = max(lookahead, cfg.MIN_LOOKAHEAD)
-    idx = closest_point_index(trajectory, pos)
-
-    target = trajectory[-1]
-    arc = 0.0
-    reached_end = True
-    for i in range(idx, len(trajectory) - 1):
-        arc += math.hypot(trajectory[i + 1].x - trajectory[i].x,
-                          trajectory[i + 1].y - trajectory[i].y)
-        if arc >= lookahead:
-            target = trajectory[i + 1]
-            reached_end = False
-            break
-    if reached_end and len(trajectory) >= 2:
-        # 推荐轨迹走完了（或车已经越过末端）：沿最后一段方向延长一个
-        # 前瞻距离。否则末端目标点会落到车后方，地图终点附近会突然打满
-        # 方向盘、驶出车道。延长方向取最后一段的切向，保持车道走向。
-        remain = max(lookahead - arc, 0.0)
-        # 末尾可能有重复点，向前找最后一段有效线段
-        a, b = trajectory[-2], trajectory[-1]
-        dx = dy = 0.0
-        for k in range(len(trajectory) - 1, 0, -1):
-            a, b = trajectory[k - 1], trajectory[k]
-            dx, dy = b.x - a.x, b.y - a.y
-            if math.hypot(dx, dy) > 1e-6:
-                break
-        n = math.hypot(dx, dy)
-        if n > 1e-6:
-            target = Vector3(b.x + dx / n * remain,
-                             b.y + dy / n * remain, b.z)
-
-    dx = target.x - pos.x
-    dy = target.y - pos.y
-    dist = math.hypot(dx, dy)
-    if dist < 1e-6:
-        return 0.0
-    err = norm_angle(math.atan2(dy, dx) - yaw)
-    if abs(err) > math.pi / 2:      # 目标在侧后方：直接打满，避免 sin 回落
-        return -1.0 if err > 0 else 1.0
-    gain = cfg.PP_STEERING_GAIN if steer_gain is None else steer_gain
-    steering = gain * 2.0 * math.sin(-err) / dist
-    return max(-1.0, min(1.0, steering))
+    return steering_control5(pos, yaw, speed, trajectory, cfg,
+                             steer_gain=steer_gain, lookahead=lookahead)
 
 
+# [通用] 加速度保护 | 任务：把常规刹车行程限制在 |a|≤MAX_ACCEL 对应范围内
 def limit_brake(brake: float, cfg: Config) -> float:
     """把常规刹车行程限制在 |a| ≤ MAX_ACCEL 对应的范围内。
 
@@ -2266,6 +2535,7 @@ def limit_brake(brake: float, cfg: Config) -> float:
     return min(brake, cfg.MAX_ACCEL / cfg.A_FULL_BRAKE)
 
 
+# [通用] 纵向控制 | 任务：无前馈精确速度环，带 |a|≤5 刹车限幅
 def tracking_speed_control(current: float, target: float,
                            cfg: Config) -> tuple[float, float]:
     """精确跟踪目标车速的速度环：不带常值前馈的 P 控制。
@@ -2282,11 +2552,13 @@ def tracking_speed_control(current: float, target: float,
     return 0.0, limit_brake(min(-accel * 0.5, 1.0), cfg)
 
 
+# [泊车] 车位工具 | 任务：取车位中心点
 def parking_slot_center(slot) -> Vector3:
     """车位中心点。"""
     return Vector3(slot.pos_x, slot.pos_y, 0.0)
 
 
+# [泊车] 车位工具 | 任务：判断点是否落在车位范围内
 def parking_slot_contains(slot, point: Vector3, margin: float = 0.0) -> bool:
     """点是否落在车位矩形内（按车位朝向展开，margin 为额外容差）。"""
     yaw = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
@@ -2301,6 +2573,7 @@ def parking_slot_contains(slot, point: Vector3, margin: float = 0.0) -> bool:
             and abs(lat) <= width / 2.0 + margin)
 
 
+# [泊车] 车位筛选 | 任务：过滤被占用/超距的车位，返回可用车位
 def available_parking_slots(msg: SimCarMsg) -> list:
     """返回未被其他车辆占用的停车位（type=PARKING_SLOT 的障碍物）。
 
@@ -2335,6 +2608,7 @@ def available_parking_slots(msg: SimCarMsg) -> list:
     return free
 
 
+# [泊车] 后车感知 | 任务：倒车时搜索正后方同车道车辆
 def find_rear_vehicle(msg: SimCarMsg, pos: Vector3, yaw: float,
                       cfg: Config, max_dist: float | None = None):
     """找自车正后方、最近的目标车辆（倒车入库防撞用）。返回 ObstacleInfo 或 None。"""
@@ -2358,6 +2632,7 @@ def find_rear_vehicle(msg: SimCarMsg, pos: Vector3, yaw: float,
     return best
 
 
+# [泊车] 碰撞检测 | 任务：计算矩形在指定方向上的半投影长度
 def _rect_half_proj(yaw: float, length: float, width: float,
                     ax: float, ay: float) -> float:
     """矩形在方向 (ax, ay) 上的半投影长度。"""
@@ -2365,6 +2640,7 @@ def _rect_half_proj(yaw: float, length: float, width: float,
             + abs(-math.sin(yaw) * ax + math.cos(yaw) * ay) * width / 2.0)
 
 
+# [泊车] 碰撞检测 | 任务：两个有向包围盒（OBB）之间的间距
 def obb_gap(a_pos: Vector3, a_yaw: float, a_len: float, a_wid: float,
             b_pos: Vector3, b_yaw: float, b_len: float, b_wid: float) -> float:
     """两个有向矩形的近似间距（SAT）：>0 分离，<0 重叠深度。
@@ -2387,6 +2663,7 @@ def obb_gap(a_pos: Vector3, a_yaw: float, a_len: float, a_wid: float,
     return best
 
 
+# [泊车] 轨迹取点 | 任务：按弧长从指定下标取泊车轨迹前瞻点
 def trajectory_lookahead_point(traj: list[Vector3], idx: int,
                                lookahead: float) -> Vector3:
     """轨迹上从 idx 沿弧长前进 lookahead 米处的点（到末端则返回末端）。"""
@@ -2398,7 +2675,9 @@ def trajectory_lookahead_point(traj: list[Vector3], idx: int,
     return traj[-1]
 
 
+# [总控] 场景状态机 | 任务：每帧识别场景类别并分派到 27 个赛题控制器
 class SingleCarController:
+    # [总控] 初始化 | 任务：建立全部场景的锁存状态、遥测统计与自适应踏板限幅
     def __init__(self, cfg: Config | None = None):
         self.cfg = cfg or Config()
         self.state = DriveState.CRUISE
@@ -2483,8 +2762,11 @@ class SingleCarController:
         self._li_ot_waiting = False
         self._li_ot_ramp = self.cfg.LI_OVERTAKE_RAMP
         self._li_ot_speed_cap = self.cfg.LI_OVERTAKE_SPEED
+        self._li_ot_clear_gap = self.cfg.LI_OVERTAKE_CLEAR_GAP
         self._li_ot_route_start = 0.0
         self._li_ot_route_end = 0.0
+        self._li_log_t = -1e9
+        self._li_block_reason = "idle"
         self._li_gap_f: float | None = None
         self._li_lead_speed_f: float | None = None
         self._li_gap_raw: float | None = None
@@ -2726,8 +3008,10 @@ class SingleCarController:
         self._max_abs_cross = 0.0
 
     # ---------- 场景初始化与分类 ----------
+    # [总控] 场景初始化 | 任务：解析静态地图、车道/禁压线索引、车位与路口
     def init_scene(self, static: SceneStaticData, msg: SimCarMsg | None = None):
         self._static = static
+        reset_speed_pid()   # 场景切换：清空 PID 积分/微分，避免残留影响新场景
         # 超车车道索引按场景静态数据重建，避免跨场景复用旧地图。
         self._lane_index = []
         self._lane_by_id = {}
@@ -2740,35 +3024,11 @@ class SingleCarController:
         self._static_avoid_last = 0.0
         # li.py 复杂路况超车状态同样按场景复位
         self._reset_li_overtake()
-        self._saw_u_turn = self.scene_kind == SceneKind.U_TURN
-        self._saw_speed_limit = self.scene_kind == SceneKind.SPEED_LIMIT
-        self._saw_roundabout = self.scene_kind == SceneKind.ROUNDABOUT
-        self._saw_overtake = self.scene_kind == SceneKind.OVERTAKE
+        # 场景进入标志：先按映射表统一清零，再按本次静态分类置位。
         self._overtake_stop_at_end = True
-        self._saw_auxiliary = self.scene_kind == SceneKind.AUXILIARY
-        self._saw_merge = self.scene_kind == SceneKind.MERGE
-        self._saw_cutout = self.scene_kind == SceneKind.CUTOUT
-        self._saw_hill_park = self.scene_kind == SceneKind.HILL_PARK
-        self._saw_t_junction = self.scene_kind == SceneKind.T_JUNCTION
-        self._saw_crossroads = self.scene_kind == SceneKind.CROSSROADS
-        self._saw_unprotected_left = (
-            self.scene_kind == SceneKind.UNPROTECTED_LEFT
-        )
-        self._saw_ped_right = (
-            self.scene_kind == SceneKind.PEDESTRIAN_RIGHT_TURN
-        )
-        self._saw_vertical_park = (
-            self.scene_kind == SceneKind.VERTICAL_PARK
-        )
-        self._saw_parallel_park = (
-            self.scene_kind == SceneKind.PARALLEL_PARK
-        )
-        self._saw_slope_park = (
-            self.scene_kind == SceneKind.SLOPE_PARK
-        )
-        self._saw_green_hold = (
-            self.scene_kind == SceneKind.HOLD_GAP
-        )
+        for attr in SCENE_SAW_ATTR.values():
+            setattr(self, attr, False)
+        self._mark_scene_seen(self.scene_kind)
         if self.cfg.USE_LINE_INDEX:
             self._line_index = LineIndex(static, self.cfg.LINE_INDEX_CELL)
 
@@ -2845,6 +3105,7 @@ class SingleCarController:
             print(f"[init] 路口点: {len(self._junctions)}")
 
     @staticmethod
+    # [总控] 场景分类 | 任务：按子场景名关键词把 27 个赛题归类为 SceneKind
     def classify_scene(name: str) -> SceneKind:
         # 「绿灯禁行/绿灯禁停」：绿灯时若路口出口阻塞则不得驶入，需要停在
         # 停止线前等待。名字含「停」不能误判成到点停车的 STOP。
@@ -2866,6 +3127,7 @@ class SingleCarController:
                 return kind
         return SceneKind.DRIVE
 
+    # [总控] 地图索引 | 任务：查询离给定点最近的车道 id
     def _nearest_lane_id(self, point) -> str | None:
         """返回离给定点最近的车道中心线 id；没有车道数据时返回 None。"""
         if not self._lane_points:
@@ -2879,6 +3141,7 @@ class SingleCarController:
                 best_id = lane_id
         return best_id
 
+    # [总控] 地图索引 | 任务：查询离给定点最近的道路 id
     def _nearest_road_id(self, point) -> str | None:
         """返回离给定点最近道路的 id；没有道路数据时返回 None。"""
         lane_id = self._nearest_lane_id(point)
@@ -2886,6 +3149,7 @@ class SingleCarController:
             return None
         return self._lane_road_ids.get(lane_id) or None
 
+    # [丁字路口通行] 路口识别 | 任务：聚类道路端点，找出 ≥3 条道路交汇的路口
     def _build_junctions(self, static: SceneStaticData) -> list[Vector3]:
         """从道路 begin/end 端点聚类，找出 >=3 条道路交汇的路口。"""
         clusters = []
@@ -2941,6 +3205,7 @@ class SingleCarController:
                 junctions.append(best_point)
         return junctions
 
+    # [丁字路口通行] 路口识别 | 任务：返回离自车最近的路口中心
     def _nearest_junction(self, pos: Vector3) -> Vector3 | None:
         if not self._junctions:
             return None
@@ -2949,6 +3214,7 @@ class SingleCarController:
             key=lambda j: distance_2d(pos, j),
         )
 
+    # [总控] 动态分类 | 任务：按实时子场景名刷新类别，并记录已进入的场景
     def _refresh_scene_kind(self, msg: SimCarMsg):
         """按当前元素名刷新类别；未匹配到关键词时保留静态分类。
 
@@ -2988,259 +3254,242 @@ class SingleCarController:
                     # 连续场景里再次进入十字路口时重新规划起步变道
                     self._reset_cross_start_lane()
             self.scene_kind = kind
-            if kind == SceneKind.U_TURN:
-                self._saw_u_turn = True
-            elif kind == SceneKind.SPEED_LIMIT:
-                self._saw_speed_limit = True
-            elif kind == SceneKind.ROUNDABOUT:
-                self._saw_roundabout = True
-            elif kind == SceneKind.OVERTAKE:
-                self._saw_overtake = True
+            if kind == SceneKind.OVERTAKE:
                 self._overtake_stop_at_end = True
-            elif kind == SceneKind.AUXILIARY:
-                self._saw_auxiliary = True
-            elif kind == SceneKind.MERGE:
-                self._saw_merge = True
-            elif kind == SceneKind.CUTOUT:
-                self._saw_cutout = True
-            elif kind == SceneKind.HILL_PARK:
-                self._saw_hill_park = True
-            elif kind == SceneKind.T_JUNCTION:
-                self._saw_t_junction = True
-            elif kind == SceneKind.CROSSROADS:
-                self._saw_crossroads = True
-            elif kind == SceneKind.UNPROTECTED_LEFT:
-                self._saw_unprotected_left = True
-            elif kind == SceneKind.PEDESTRIAN_RIGHT_TURN:
-                self._saw_ped_right = True
-            elif kind == SceneKind.VERTICAL_PARK:
-                self._saw_vertical_park = True
-            elif kind == SceneKind.HOLD_GAP:
-                self._saw_green_hold = True
-            elif kind == SceneKind.PARALLEL_PARK:
-                self._saw_parallel_park = True
-            elif kind == SceneKind.SLOPE_PARK:
-                self._saw_slope_park = True
+            self._mark_scene_seen(kind)
+
+    # [总控] 场景标志 | 任务：按 SCENE_SAW_ATTR 记录本场已进入的场景类别
+    def _mark_scene_seen(self, kind: SceneKind):
+        """记录已进入的场景类别；报告按 SCENE_SAW_ATTR 里的标志输出自检。"""
+        attr = SCENE_SAW_ATTR.get(kind)
+        if attr is not None:
+            setattr(self, attr, True)
 
     # ---------- 每帧决策入口 ----------
+    # [总控] 每帧决策 | 任务：更新状态→分派控制→输出 VehicleControl，并周期打印遥测
     def decide(self, msg: SimCarMsg) -> VehicleControl:
         self._last_used_time = msg.scene_status.used_time
         self._update_state(msg)
         vc = self._dispatch(msg)
 
-        # 每 20 帧打印一次状态，方便调试
+        # 每 20 帧打印一次状态；字段表驱动，避免逐状态重复分支
         self._log_counter += 1
         if self._log_counter % 20 == 0:
-            extra = ""
-            if self.state == DriveState.WAIT_GAP:
-                extra = (f" | blocked={self._downstream_blocked} "
-                         f"d_line={self._stop_line_front_dist:.1f}m "
-                         f"committed={self._green_committed} "
-                         f"crossed={self._green_crossed} "
-                         f"start_conflict={self._start_conflict}")
-            elif self.state == DriveState.STOP:
-                t = self._target_point(msg)
-                if t is not None:
-                    extra = (f" | target=({t.x:.2f},{t.y:.2f}) "
-                             f"d={distance_2d(ego_pos(msg), t):.2f}m "
-                             f"a_f={self._accel_f:+.2f} "
-                             f"max|a|={self._max_abs_accel:.2f} "
-                             f"thr={vc.throttle:.2f} "
-                             f"brk={vc.brake:.2f}")
-                else:
-                    extra = " | target=None"
-            elif self.state == DriveState.FOLLOW:
-                front = find_front_vehicle(msg, ego_pos(msg),
-                                           ego_yaw_rad(msg), self.cfg)
-                if front is not None:
-                    gap = math.hypot(front.pos_x - msg.pose_gnss.pos_x,
-                                     front.pos_y - msg.pose_gnss.pos_y)
-                    extra = f" | front=#{front.id} gap={gap:.1f}m"
-                else:
-                    extra = " | front=None"
-            elif self.state == DriveState.U_TURN:
-                extra = (f" | target={self._last_target_speed:.1f}m/s "
-                         f"cross={self._last_cross_track:+.2f}m "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed:.2f}")
-            elif self.state == DriveState.SPEED_LIMIT:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max_over={self._max_over_limit_kmh:.1f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.ROUNDABOUT:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"cross={self._last_cross_track:+.2f}m "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.OVERTAKE:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"gap={self._last_front_gap:.1f}m "
-                         f"offset={self._overtake_offset_cmd:+.2f}m "
-                         f"phase={self._overtake_phase} "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.AUXILIARY:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"cross={self._last_cross_track:+.2f}m "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.MERGE:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"gap={self._last_front_gap:.1f}m "
-                         f"joined={self._merge_joined} "
-                         f"cross={self._last_cross_track:+.2f}m "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.CUTOUT:
-                over = max(
-                    0.0,
-                    msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh,
-                )
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"limit={self._control_limit_kmh:.0f}km/h "
-                         f"over={over:.1f} "
-                         f"cross={self._last_cross_track:+.2f}m "
-                         f"clr={self._last_line_clearance:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.VERTICAL_PARK:
-                extra = (f" | target={self._last_target_speed:.2f}m/s "
-                         f"d={self._last_end_distance:.2f}m "
-                         f"phase={self._park_phase.name} "
-                         f"hold={self._park_hold_time:.1f}s "
-                         f"stopped={self._park_stopped} "
-                         f"hdg={math.degrees(self._park_stop_heading_err):.1f}deg "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.SLOPE_PARK:
-                extra = (f" | target={self._last_target_speed:.2f}m/s "
-                         f"d={self._last_end_distance:.2f}m "
-                         f"phase={self._park_phase.name} "
-                         f"hold={self._park_hold_time:.1f}s "
-                         f"stopped={self._park_stopped} "
-                         f"hdg={math.degrees(self._park_stop_heading_err):.1f}deg "
-                         f"lat={self._park_stop_lateral_err:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.PARALLEL_PARK:
-                extra = (f" | target={self._last_target_speed:.2f}m/s "
-                         f"d={self._last_end_distance:.2f}m "
-                         f"phase={self._park_lane_phase} "
-                         f"hold={self._park_hold_time:.1f}s "
-                         f"stopped={self._park_stopped} "
-                         f"hdg={math.degrees(self._park_stop_heading_err):.1f}deg "
-                         f"lat={self._park_stop_lateral_err:.2f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.HILL_PARK:
-                extra = (f" | target={self._last_target_speed:.2f}m/s "
-                         f"d={self._last_end_distance:.2f}m "
-                         f"hold={self._hill_hold_time:.1f}s "
-                         f"stopped={self._hill_stopped} "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state == DriveState.T_JUNCTION:
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"jd={self._tj_min_junction_distance:.1f}m "
-                         f"other_d={self._tj_min_other_distance:.1f}m "
-                         f"conflict={self._tj_conflict} "
-                         f"yielded={self._tj_yielded} "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            elif self.state in (
-                    DriveState.CROSSROADS, DriveState.UNPROTECTED_LEFT):
-                # 控制已交给 li.py 路口管线，详细状态见 [LI路口] 日志
-                extra = " | controlled_by=li_intersection"
-            elif self.state == DriveState.PEDESTRIAN_RIGHT_TURN:
-                sig = (self._cross_signal_state.name
-                       if self._cross_signal_state is not None else "None")
-                extra = (f" | target={self._last_target_speed * 3.6:.1f}km/h "
-                         f"signal={sig} "
-                         f"d_line={self._cross_stop_distance:.1f}m "
-                         f"end_d={self._last_end_distance:.1f}m "
-                         f"stop={self._right_stop_reason or '-'} "
-                         f"conflict={self._cross_conflict} "
-                         f"yielded={self._cross_yielded} "
-                         f"other_d={self._cross_min_other_distance:.1f}m "
-                         f"margin={self._last_body_margin:+.2f}m "
-                         f"a_f={self._accel_f:+.2f} "
-                         f"max|a|={self._max_abs_accel:.2f} "
-                         f"maxv={self._max_speed * 3.6:.1f}km/h")
-            line = (f"[{self.state.name}] "
-                    f"speed={msg.main_vehicle.speed:.2f} "
-                    f"used={msg.scene_status.used_time:.1f}s "
-                    f"scene={msg.scene_status.sub_scene_name}{extra}")
+            line = self._telemetry_line(msg, vc)
             print(line)
-            # 同时写入 single_car_controller.log，便于赛后直接看日志定位
             logging.getLogger(__name__).info(line)
         return vc
 
+    # [总控] 遥测格式化 | 任务：表驱动生成一行状态日志，集中管理 27 场景的调试字段
+    def _telemetry_line(self, msg: SimCarMsg, vc: VehicleControl) -> str:
+        kmh = msg.main_vehicle.speed * 3.6
+        over = max(0.0, kmh - self._scoring_limit_kmh)
+
+        # [总控] 遥测 | 任务：各场景共用的加速度/峰值速度字段
+        def common() -> dict:
+            return {
+                "a_f": f"{self._accel_f:+.2f}",
+                "max|a|": f"{self._max_abs_accel:.2f}",
+                "maxv": f"{self._max_speed * 3.6:.1f}km/h",
+            }
+
+        # [限速行驶] 遥测 | 任务：目标速度、限速与超速量（km/h）
+        def kmh_fields() -> dict:
+            d = {
+                "target": f"{self._last_target_speed * 3.6:.1f}km/h",
+                "limit": f"{self._control_limit_kmh:.0f}km/h",
+                "over": f"{over:.1f}",
+            }
+            d.update(common())
+            return d
+
+        # [泊车] 遥测 | 任务：低速目标速度字段（m/s）
+        def mps_fields() -> dict:
+            d = {"target": f"{self._last_target_speed:.2f}m/s"}
+            d.update(common())
+            return d
+
+        # [垂直车道泊车] 遥测 | 任务：泊车阶段、保持时间、航向误差与压线余量
+        def park_fields() -> dict:
+            d = mps_fields()
+            d.update({
+                "d": f"{self._last_end_distance:.2f}m",
+                "phase": self._park_phase.name,
+                "hold": f"{self._park_hold_time:.1f}s",
+                "stopped": self._park_stopped,
+                "hdg": f"{math.degrees(self._park_stop_heading_err):.1f}deg",
+                "margin": f"{self._last_body_margin:+.2f}m",
+            })
+            return d
+
+        # [车辆停止] 遥测 | 任务：目标点距离与踏板开度
+        def stop_fields() -> dict:
+            t = self._target_point(msg)
+            if t is None:
+                return {"target": None}
+            d = {
+                "target": f"({t.x:.2f},{t.y:.2f})",
+                "d": f"{distance_2d(ego_pos(msg), t):.2f}m",
+                "thr": f"{vc.throttle:.2f}",
+                "brk": f"{vc.brake:.2f}",
+            }
+            d.update(common())
+            return d
+
+        # [车辆跟随] 遥测 | 任务：前车编号与跟车间距
+        def follow_fields() -> dict:
+            front = find_front_vehicle(msg, ego_pos(msg),
+                                       ego_yaw_rad(msg), self.cfg)
+            if front is None:
+                return {"front": None}
+            gap = math.hypot(front.pos_x - msg.pose_gnss.pos_x,
+                             front.pos_y - msg.pose_gnss.pos_y)
+            return {"front": f"#{front.id} gap={gap:.1f}m"}
+
+        # [U 型弯] 遥测 | 任务：目标速度、横向误差与压线余量
+        def u_turn_fields() -> dict:
+            d = {"target": f"{self._last_target_speed:.1f}m/s",
+                 "cross": f"{self._last_cross_track:+.2f}m",
+                 "clr": f"{self._last_line_clearance:.2f}m",
+                 "margin": f"{self._last_body_margin:+.2f}m"}
+            d.update(common())
+            return d
+
+        # [环形转弯 / 匝道行驶] 遥测 | 任务：横向误差、压线余量与终点距离
+        def line_fields() -> dict:
+            d = kmh_fields()
+            d.update({
+                "cross": f"{self._last_cross_track:+.2f}m",
+                "clr": f"{self._last_line_clearance:.2f}m",
+                "margin": f"{self._last_body_margin:+.2f}m",
+                "end_d": f"{self._last_end_distance:.1f}m",
+            })
+            return d
+
+        # [有行人右转] 遥测 | 任务：灯态、停止线距离与行人让行状态
+        def right_turn_fields() -> dict:
+            d = kmh_fields()
+            sig = (self._cross_signal_state.name
+                   if self._cross_signal_state is not None else "None")
+            d.update({
+                "signal": sig,
+                "d_line": f"{self._cross_stop_distance:.1f}m",
+                "end_d": f"{self._last_end_distance:.1f}m",
+                "stop": self._right_stop_reason or "-",
+                "conflict": self._cross_conflict,
+                "yielded": self._cross_yielded,
+                "other_d": f"{self._cross_min_other_distance:.1f}m",
+                "margin": f"{self._last_body_margin:+.2f}m",
+            })
+            return d
+
+        # [丁字路口通行] 遥测 | 任务：路口与冲突车距离、让行状态
+        def t_junction_fields() -> dict:
+            d = kmh_fields()
+            d.update({
+                "jd": f"{self._tj_min_junction_distance:.1f}m",
+                "other_d": f"{self._tj_min_other_distance:.1f}m",
+                "conflict": self._tj_conflict,
+                "yielded": self._tj_yielded,
+                "margin": f"{self._last_body_margin:+.2f}m",
+            })
+            return d
+
+        # [斜坡泊车] 遥测 | 任务：泊车状态叠加横向误差
+        def slope_park_fields() -> dict:
+            d = park_fields()
+            d["lat"] = f"{self._park_stop_lateral_err:.2f}m"
+            return d
+
+        # [平行车道泊车] 遥测 | 任务：S 弯泊车阶段、航向与横向误差
+        def parallel_park_fields() -> dict:
+            d = mps_fields()
+            d.update({
+                "d": f"{self._last_end_distance:.2f}m",
+                "phase": self._park_lane_phase,
+                "hold": f"{self._park_hold_time:.1f}s",
+                "stopped": self._park_stopped,
+                "hdg": f"{math.degrees(self._park_stop_heading_err):.1f}deg",
+                "lat": f"{self._park_stop_lateral_err:.2f}m",
+                "margin": f"{self._last_body_margin:+.2f}m",
+            })
+            d.update(common())
+            return d
+
+        # [上下坡驻车] 遥测 | 任务：驻车保持时间与停车状态
+        def hill_park_fields() -> dict:
+            d = mps_fields()
+            d.update({
+                "d": f"{self._last_end_distance:.2f}m",
+                "hold": f"{self._hill_hold_time:.1f}s",
+                "stopped": self._hill_stopped,
+                "margin": f"{self._last_body_margin:+.2f}m",
+            })
+            return d
+
+        # [左侧车道超车] 遥测 | 任务：前车间距、横移偏移与超车阶段
+        def overtake_fields() -> dict:
+            d = kmh_fields()
+            d.update({
+                "gap": f"{self._last_front_gap:.1f}m",
+                "offset": f"{self._overtake_offset_cmd:+.2f}m",
+                "phase": self._overtake_phase,
+                "clr": f"{self._last_line_clearance:.2f}m",
+                "margin": f"{self._last_body_margin:+.2f}m",
+                "end_d": f"{self._last_end_distance:.1f}m",
+                "max_over": f"{self._max_over_limit_kmh:.1f}",
+            })
+            return d
+
+        # [车辆汇入] 遥测 | 任务：通用路径字段叠加前车间距与汇入完成标志
+        def merge_fields() -> dict:
+            d = line_fields()
+            d.update({
+                "gap": f"{self._last_front_gap:.1f}m",
+                "joined": self._merge_joined,
+            })
+            return d
+
+        # [绿灯禁行] 遥测 | 任务：出口阻塞、驶入许可与越线状态
+        def wait_gap_fields() -> dict:
+            return {
+                "blocked": self._downstream_blocked,
+                "d_line": f"{self._stop_line_front_dist:.1f}m",
+                "committed": self._green_committed,
+                "crossed": self._green_crossed,
+                "start_conflict": self._start_conflict,
+            }
+
+        specs = {
+            DriveState.WAIT_GAP: wait_gap_fields,
+            DriveState.STOP: stop_fields,
+            DriveState.FOLLOW: follow_fields,
+            DriveState.U_TURN: u_turn_fields,
+            DriveState.SPEED_LIMIT: kmh_fields,
+            DriveState.ROUNDABOUT: line_fields,
+            DriveState.OVERTAKE: overtake_fields,
+            DriveState.AUXILIARY: line_fields,
+            DriveState.MERGE: merge_fields,
+            DriveState.CUTOUT: line_fields,
+            DriveState.VERTICAL_PARK: park_fields,
+            DriveState.SLOPE_PARK: slope_park_fields,
+            DriveState.PARALLEL_PARK: parallel_park_fields,
+            DriveState.HILL_PARK: hill_park_fields,
+            DriveState.T_JUNCTION: t_junction_fields,
+            DriveState.CROSSROADS: lambda: {"controlled_by": "li_intersection"},
+            DriveState.UNPROTECTED_LEFT: lambda: {"controlled_by": "li_intersection"},
+            DriveState.PEDESTRIAN_RIGHT_TURN: right_turn_fields,
+        }
+        fields = specs.get(self.state, lambda: {})()
+        extra = ""
+        if fields:
+            extra = " | " + " ".join(f"{k}={v}" for k, v in fields.items())
+        return (f"[{self.state.name}] speed={msg.main_vehicle.speed:.2f} "
+                f"used={msg.scene_status.used_time:.1f}s "
+                f"scene={msg.scene_status.sub_scene_name}{extra}")
+
     # ---------- 状态切换 ----------
+    # [总控] 状态切换 | 任务：红灯优先，其次按场景类别映射到运行状态
     def _update_state(self, msg: SimCarMsg):
         self._refresh_scene_kind(msg)
         pos = ego_pos(msg)
@@ -3274,103 +3523,18 @@ class SingleCarController:
                     self.state = DriveState.WAIT_LIGHT
                     return
 
-        # 优先级 2：场景分类
-        if self.scene_kind == SceneKind.STOP:
-            self.state = DriveState.STOP
-        elif self.scene_kind == SceneKind.FOLLOW:
-            self.state = DriveState.FOLLOW
-        elif self.scene_kind == SceneKind.PARK:
-            self.state = DriveState.PARK
-        elif self.scene_kind == SceneKind.U_TURN:
-            self.state = DriveState.U_TURN
-        elif self.scene_kind == SceneKind.SPEED_LIMIT:
-            self.state = DriveState.SPEED_LIMIT
-        elif self.scene_kind == SceneKind.ROUNDABOUT:
-            self.state = DriveState.ROUNDABOUT
-        elif self.scene_kind == SceneKind.OVERTAKE:
-            self.state = DriveState.OVERTAKE
-        elif self.scene_kind == SceneKind.AUXILIARY:
-            self.state = DriveState.AUXILIARY
-        elif self.scene_kind == SceneKind.MERGE:
-            self.state = DriveState.MERGE
-        elif self.scene_kind == SceneKind.CUTOUT:
-            self.state = DriveState.CUTOUT
-        elif self.scene_kind == SceneKind.HILL_PARK:
-            self.state = DriveState.HILL_PARK
-        elif self.scene_kind == SceneKind.T_JUNCTION:
-            self.state = DriveState.T_JUNCTION
-        elif self.scene_kind == SceneKind.CROSSROADS:
-            self.state = DriveState.CROSSROADS
-        elif self.scene_kind == SceneKind.UNPROTECTED_LEFT:
-            self.state = DriveState.UNPROTECTED_LEFT
-        elif self.scene_kind == SceneKind.PEDESTRIAN_RIGHT_TURN:
-            self.state = DriveState.PEDESTRIAN_RIGHT_TURN
-        elif self.scene_kind == SceneKind.VERTICAL_PARK:
-            self.state = DriveState.VERTICAL_PARK
-        elif self.scene_kind == SceneKind.PARALLEL_PARK:
-            self.state = DriveState.PARALLEL_PARK
-        elif self.scene_kind == SceneKind.SLOPE_PARK:
-            self.state = DriveState.SLOPE_PARK
-        else:
-            self.state = DriveState.CRUISE
+        # 优先级 2：场景分类 → 控制状态（映射表见 SCENE_STATE）
+        self.state = SCENE_STATE.get(self.scene_kind, DriveState.CRUISE)
 
     # ---------- 分派 ----------
+    # [总控] 状态分派 | 任务：按 STATE_HANDLERS 把运行状态映射到控制函数
     def _dispatch(self, msg: SimCarMsg) -> VehicleControl:
-        match self.state:
-            case DriveState.CRUISE:
-                return self._control_cruise(msg)
-            case DriveState.STOP:
-                return self._control_stop(msg)
-            case DriveState.FOLLOW:
-                return self._control_follow(msg)
-            case DriveState.WAIT_LIGHT:
-                return self._control_wait_light(msg)
-            case DriveState.WAIT_GAP:
-                return self._control_wait_light(msg)
-            case DriveState.PARK:
-                return self._control_park(msg)
-            case DriveState.U_TURN:
-                return self._control_u_turn(msg)
-            case DriveState.SPEED_LIMIT:
-                return self._control_speed_limit(msg)
-            case DriveState.ROUNDABOUT:
-                return self._control_roundabout(msg)
-            case DriveState.OVERTAKE:
-                return self._control_overtake5(msg)
-            case DriveState.AUXILIARY:
-                return self._control_auxiliary(msg)
-            case DriveState.MERGE:
-                return self._control_merge(msg)
-            case DriveState.CUTOUT:
-                return self._control_cutout(msg)
-            case DriveState.HILL_PARK:
-                return self._control_hill_park(msg)
-            case DriveState.T_JUNCTION:
-                return self._control_t_junction(msg)
-            case DriveState.CROSSROADS:
-                # 十字路口：改用 li.py 路口管线
-                return self._li_control(msg)
-            case DriveState.UNPROTECTED_LEFT:
-                # 无保护左转：改用 li.py 路口管线
-                return self._li_control(msg)
-            case DriveState.PEDESTRIAN_RIGHT_TURN:
-                return self._control_ped_right_turn(msg)
-            case DriveState.VERTICAL_PARK:
-                # 垂直车道泊车走 controller6 流程：沿车道直行到准备点
-                # （车尾越过车位、与前车车头平齐）→ 停稳挂 R → 规划
-                # 圆弧倒车入库 → 按位姿反复揉库 → 居中后保持 5s。
-                return self._control_park(msg)
-            case DriveState.PARALLEL_PARK:
-                # 平行车道泊车走 controller6 的专用流程：
-                # 沿车道驶到准备点停稳 → 后轴 S 形倒车入位 → 保持 5s
-                return self._control_park_lane(msg)
-            case DriveState.SLOPE_PARK:
-                # 斜坡泊车走 controller6 的平行/斜坡专用流程：
-                # _control_park → 准备点停稳挂倒挡 → S 形倒车 → 刹车保持
-                return self._control_park(msg)
-        return self._control_cruise(msg)
+        """按 STATE_HANDLERS 表分派；未登记的运行状态回退到通用巡航。"""
+        handler = STATE_HANDLERS.get(self.state, "_control_cruise")
+        return getattr(self, handler)(msg)
 
     # ---------- 各状态实现 ----------
+    # [总控] 目标点 | 任务：优先取子场景终点，其次取推荐轨迹末端
     def _target_point(self, msg: SimCarMsg) -> Vector3 | None:
         """停车/巡航的目标点：优先当前子场景终点，其次推荐轨迹末端。"""
         ep = msg.scene_status.end_point
@@ -3380,22 +3544,16 @@ class SingleCarController:
             return msg.trajectory[-1]
         return None
 
+    # [场景] 连续转弯 / 环形转弯 / 匝道行驶 | 任务：按前方曲率动态限速并处理路口减速
     def _cruise_target_speed(self, msg: SimCarMsg) -> float:
         """根据前方轨迹曲率动态限速：弯越急目标速度越低。"""
-        traj = msg.trajectory
-        if not traj:
-            target = self.cfg.TARGET_SPEED
-        else:
-            idx = closest_point_index(traj, ego_pos(msg))
-            curv = max_curvature_ahead(
-                traj, idx, self.cfg.CURVE_LOOKAHEAD
-            )
-            if curv > 1e-3:
-                # v = sqrt(a_lat / curvature)，横向加速度受限
-                v_curve = math.sqrt(self.cfg.LAT_ACCEL_LIMIT / curv)
-                target = min(self.cfg.TARGET_SPEED, v_curve)
-            else:
-                target = self.cfg.TARGET_SPEED
+        target, _cross = curvature_speed_limit(
+            msg.trajectory, ego_pos(msg),
+            self.cfg.TARGET_SPEED,
+            self.cfg.LAT_ACCEL_LIMIT,
+            self.cfg.CURVE_LOOKAHEAD,
+            min_curv=1e-3,
+        )
 
         # 绿灯禁行：全场景匀速行驶，目标恒定 8m/s；只在出口阻塞、
         # 需要停车让行时才按安全曲线减速（评分要求 |a|≤5 且速度平稳）。
@@ -3435,68 +3593,48 @@ class SingleCarController:
                         + 0.5 * (gap - self.cfg.FOLLOW_GAP)))
         return target
 
+    # [场景] 连续转弯 / 环形转弯 / 匝道行驶 | 任务：通用推荐轨迹跟踪，细分直行/直角/变道/复杂超车
     def _control_cruise(self, msg: SimCarMsg) -> VehicleControl:
         # 绿灯禁行（规则 2.25）统一走匀速 + 禁压线控制器，即使场景名里
         # 还带“直行/变道”也不改走其它分支。
         if self.scene_kind == SceneKind.HOLD_GAP:
             return self._control_green_hold_cruise(msg)
 
-        # 车辆直线专项：按 12.25m/s 封顶、5m/s² 加减速的优化曲线行驶
+        # DRIVE 类场景的专项细分（直行/直角转弯/变道/复杂路况超车）：
+        # 按 DRIVE_SCENE_TASKS 表匹配场景名，新增细分只需补一行。
         name = msg.scene_status.sub_scene_name or ""
         if (not name and self._static is not None
                 and self._static.sub_scenes):
             name = self._static.sub_scenes[0].name
         lower = name.lower()
-        if "直行" in name or "直线" in name or "straight" in lower:
-            return self._control_straight(msg)
-        # 直角转弯（评分规则 2.5）：3m 转弯半径，必须低速短前瞻过弯，
-        # 否则横向加速度和切内角压线都会丢分。
-        if ("直角" in name or "right angle" in lower
-                or "right-angle" in lower):
-            return self._control_right_angle(msg)
+        for keys, method in DRIVE_SCENE_TASKS:
+            if any(k in name or k in lower for k in keys):
+                return getattr(self, method)(msg)
 
-        # 车辆变道（移植自 li.py）：静态障碍避让 + 终点相邻车道偏移，
-        # 再按推荐轨迹纯追踪。li.py 里变道属于 DRIVE，不单独建状态机。
-        if ("变道" in name or "lane change" in lower
-                or "lane-change" in lower):
-            return self._control_lane_change(msg)
-
-        # 复杂路况超车（移植自 li.py 的 OVERTAKE 分支）：左侧偏移超车
-        # + 跟车防撞。li.py 里复杂路况超车也走 OVERTAKE，没有独立状态机。
-        if ("复杂路况" in name or "complex overtake" in lower
-                or "complex-overtake" in lower):
-            return self._control_li_overtake(msg)
-
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
+        # 通用巡航：统一走 _control_speed_regulated（曲率限速 + 自适应
+        # 踏板 + 加速度保护 + 禁压线安全层 + 纯追踪），不再在每个通用
+        # 场景里重复“速度 P 控制 + 手动加速度钳位 + 裸纯追踪”。
         target = self._cruise_target_speed(msg)
-        vc.throttle, vc.brake = speed_control(
-            msg.main_vehicle.speed, target, self.cfg)
-        speed = msg.main_vehicle.speed
-        # 接近停止线但仍高于路口限速：加强制动，确保车头进入 10m
-        # 检测区前已降到 INTERSECTION_SPEED，红灯亮起时来得及停在
-        # 0-3m 区间。
+        hard_limit = None
         if (0.0 < self._stop_line_front_dist
-                < self.cfg.INTERSECTION_SLOW_DIST
-                and speed > self.cfg.INTERSECTION_SPEED + 0.15):
-            vc.throttle = 0.0
-            vc.brake = max(vc.brake, min(
-                0.62, (speed - self.cfg.INTERSECTION_SPEED) * 0.8,
-            ))
-        # 直行加速度保护：评分要求行驶过程中 |a|≤5m/s² 才有加分。
-        # speed_control 的刹车输出最大到 1.0（满刹约 7.5m/s²），这里按
-        # 踏板标定把纵向加速度压到 4.7m/s² 以内（留 0.3 余量）；满油门
-        # 约 4.5m/s²，本身不超限。
-        accel_limit = self.cfg.MAX_ACCEL - 0.3
-        vc.throttle = min(
-            vc.throttle, accel_limit / max(self.cfg.A_FULL_THROTTLE, 1e-3))
-        vc.brake = min(
-            vc.brake, accel_limit / max(self.cfg.A_FULL_BRAKE, 1e-3))
-        vc.steering = steering_control(
-            ego_pos(msg), ego_yaw_rad(msg), msg.main_vehicle.speed,
-            msg.trajectory, self.cfg)
-        return vc
+                < self.cfg.INTERSECTION_SLOW_DIST):
+            # 接近停止线先压到路口限速，保证红灯能停在 0-3m。
+            target = min(target, self.cfg.INTERSECTION_SPEED)
+            hard_limit = self.cfg.INTERSECTION_SPEED
+        if msg.trajectory and len(msg.trajectory) >= 2:
+            _, _, _, cross, _ = closest_segment_projection(
+                msg.trajectory, ego_pos(msg))
+            self._last_cross_track = cross
+        else:
+            self._last_cross_track = 0.0
+        return self._control_speed_regulated(
+            msg, target, u_turn=False,
+            hard_speed_limit_mps=hard_limit,
+            line_bias_gain=0.10,
+            decel_limit=self.cfg.T_JUNCTION_DECEL,
+        )
 
+    # [场景] 绿灯禁行 | 任务：出口畅通时 8m/s 匀速通过路口，阻塞时按安全曲线停车
     def _control_green_hold_cruise(self, msg: SimCarMsg) -> VehicleControl:
         """绿灯禁行（规则 2.25）匀速巡航。
 
@@ -3532,6 +3670,7 @@ class SingleCarController:
             decel_limit=cfg.GREEN_DECEL_RATE,
         )
 
+    # [场景] 车辆直行 | 任务：起点直行到终点，按 12m/s 巡航与 v=sqrt(2ad) 停车曲线
     def _control_straight(self, msg: SimCarMsg) -> VehicleControl:
         """车辆直行（评分规则 2.1）：起点直行到终点。
 
@@ -3635,6 +3774,7 @@ class SingleCarController:
                 pos, yaw, v, msg.trajectory, cfg)
         return vc
 
+    # [场景] 直角转弯 | 任务：3m 半径低速短前瞻过弯，抑制切内角与横向加速度
     def _control_right_angle(self, msg: SimCarMsg) -> VehicleControl:
         """直角转弯（评分规则 2.5）：3m 转弯半径，100s 内到达终点。
 
@@ -3751,6 +3891,7 @@ class SingleCarController:
         return vc
 
     # ---------- U 型弯专项控制 ----------
+    # [场景] U 型弯 | 任务：估计纵向加速度并自适应放大/收缩油门刹车限幅
     def _update_longitudinal_state(self, msg: SimCarMsg):
         """用仿真 used_time 估算纵向加速度，供加速度保护使用。"""
         t = msg.scene_status.used_time
@@ -3889,6 +4030,7 @@ class SingleCarController:
         self._last_time = t
         self._last_speed = v
 
+    # [场景] U 型弯 | 任务：按 40m 预瞄曲率把目标速度压到 sqrt(a_lat/κ)
     def _u_turn_target_speed(self, msg: SimCarMsg) -> float:
         """U 型弯目标速度：曲率限速 + 全局上限。
 
@@ -3913,11 +4055,13 @@ class SingleCarController:
             v_curve = self.cfg.U_TURN_SPEED
         return min(self.cfg.U_TURN_SPEED, self.cfg.TARGET_SPEED, v_curve)
 
+    # [场景] U 型弯 | 任务：曲率限速+短前瞻纯追踪+加速度与转向变化率保护
     def _control_u_turn(self, msg: SimCarMsg) -> VehicleControl:
         raw_target = self._u_turn_target_speed(msg)
         return self._control_speed_regulated(msg, raw_target, u_turn=True)
 
     # ---------- 车辆变道控制（移植自 li.py） ----------
+    # [场景] 车辆变道 | 任务：按曲率、静态障碍与跟车间距计算变道目标速度
     def _lane_change_target_speed(self, msg: SimCarMsg,
                                   traj: list[Vector3]) -> float:
         """变道目标速度：曲率限速 + 静态障碍限速（移植自 li.py）。
@@ -3958,6 +4102,7 @@ class SingleCarController:
 
         return max(0.0, min(target, cfg.TARGET_SPEED))
 
+    # [场景] 车辆变道 | 任务：锁存静态障碍绕行方向与横向偏移
     def _lane_static_avoid(self, msg: SimCarMsg, traj: list[Vector3],
                            ego_s: float, total: float) -> list[Vector3] | None:
         """锁存式静态避让（移植自 li.py）：起步时一次性决定向右/向左 1.6m。
@@ -3997,6 +4142,7 @@ class SingleCarController:
         return offset_trajectory_lateral(
             traj, start, total, offset, ramp=ramp)
 
+    # [场景] 车辆变道 | 任务：终点在相邻车道时生成平滑横向偏移
     def _lane_change_goal_offset(
         self, msg: SimCarMsg, traj: list[Vector3],
         ego_s: float, total: float,
@@ -4037,6 +4183,7 @@ class SingleCarController:
         return offset_trajectory_lateral(
             traj, start, end, goal_d, ramp=10.0)
 
+    # [场景] 车辆变道 | 任务：绕障偏移+终点车道偏移后按推荐轨迹纯追踪
     def _control_lane_change(self, msg: SimCarMsg) -> VehicleControl:
         """车辆变道（移植自 li.py）：静态避让 + 终点相邻车道平滑偏移。
 
@@ -4085,6 +4232,7 @@ class SingleCarController:
         )
 
     # ---------- 复杂路况超车（移植自 li.py 的 OVERTAKE 分支） ----------
+    # [场景] 复杂路况超车 | 任务：复位超车横向偏移、前车锁定与间距滤波状态
     def _reset_li_overtake(self):
         """复位复杂路况超车状态（初始化 / 场景重开时调用）。"""
         self._li_ot_active = False
@@ -4093,13 +4241,17 @@ class SingleCarController:
         self._li_ot_waiting = False
         self._li_ot_ramp = self.cfg.LI_OVERTAKE_RAMP
         self._li_ot_speed_cap = self.cfg.LI_OVERTAKE_SPEED
+        self._li_ot_clear_gap = self.cfg.LI_OVERTAKE_CLEAR_GAP
         self._li_ot_route_start = 0.0
         self._li_ot_route_end = 0.0
+        self._li_log_t = -1e9
+        self._li_block_reason = "idle"
         self._li_gap_f = None
         self._li_lead_speed_f = None
         self._li_gap_raw = None
         self._li_gap_raw_t = None
 
+    # [场景] 复杂路况超车 | 任务：按曲率、限速牌与超车阶段计算基础速度
     def _li_base_speed(self, msg: SimCarMsg,
                        route: list[Vector3]) -> float:
         """li.py _base_speed 的巡航运：13m/s 巡航 + 限速牌 + 曲率。"""
@@ -4125,6 +4277,7 @@ class SingleCarController:
             self._last_cross_track = 0.0
         return max(0.0, target)
 
+    # [场景] 复杂路况超车 | 任务：按同路径前车间距收敛目标速度，避免追尾
     def _li_follow_constraint(
         self, msg: SimCarMsg, route: list[Vector3], cum: list[float],
         ego_s: float, ego_d: float, speed: float, target: float,
@@ -4136,13 +4289,21 @@ class SingleCarController:
         if len(route) >= 2:
             ref_yaw = closest_segment_projection(
                 route, ego_pos(msg))[4]
-        leads = find_li_leads(msg, cfg, ref_yaw=ref_yaw)
+        leads = find_li_leads(
+            msg, cfg, ref_yaw=ref_yaw, route=route, cum=cum,
+            ego_s=ego_s, ego_d=ego_d)
         if not leads:
             self._li_gap_f = None
             self._li_lead_speed_f = None
             self._li_gap_raw = None
             self._li_gap_raw_t = None
-            return target, False
+            if not self._li_ot_active:
+                return target, False
+            # 超车中：被超车辆已经离开 ±2.2m 搜索带（横移接近完成或已
+            # 并行），但目标车道前方仍可能有车，必须继续做超车防撞保护，
+            # 不能在这里直接放行。
+            return self._li_overtake_guard(
+                msg, route, cum, ego_s, ego_d, target)
 
         lead = leads[0]
         raw_gap = float(lead.gap)
@@ -4174,8 +4335,10 @@ class SingleCarController:
         lead_speed = self._li_lead_speed_f or 0.0
         if not self._li_ot_active:
             if self._li_ot_waiting:
-                # 左道有空隙但离前车太近：比前车慢 1.5m/s，主动拉开距离
-                return min(target, max(0.0, lead_speed - 1.5)), True
+                # 左道有空隙但离前车太近：比前车慢 1.5m/s，主动拉开距离。
+                # 这里不能返回 hold=True（会把目标速度直接压到 0 刹停，
+                # 既拖慢流程又容易被后车追尾），只降速不刹停。
+                return min(target, max(0.0, lead_speed - 1.5)), False
             gap_target = cfg.LI_FOLLOW_GAP
             gap_err = self._li_gap_f - gap_target
             rel_speed = lead_speed - speed
@@ -4185,16 +4348,41 @@ class SingleCarController:
                 return 0.0, True
             return v_cmd, lead_speed < 0.3
 
-        # 超车进行中：本车道的前车是要超越的对象，不再按跟车处理；
-        # 只对超车目标车道正前方 7m 内的车硬制动，避免变道后追尾。
+        return self._li_overtake_guard(msg, route, cum, ego_s, ego_d, target)
+
+    # [场景] 复杂路况超车 | 任务：超车中按实际横移进度做纵向防撞保护
+    def _li_overtake_guard(
+        self, msg: SimCarMsg, route: list[Vector3], cum: list[float],
+        ego_s: float, ego_d: float, target: float,
+    ) -> tuple[float, bool]:
+        """超车过程中的两级防撞约束。
+
+        ① 横移保护：自车**实际**横向位置仍与被超车辆同一走廊
+           （|ego_d| < MIN_CLEAR_OFFSET）时，按 v=前车速度 + sqrt(2ad)
+           收敛目标速度，始终保持 CLEAR_GAP 以上的纵向间距；横移完成后
+           才允许加速超越。
+        ② 目标车道兜底：参考线正前方 7m 内的车直接硬制动。
+        """
+        cfg = self.cfg
+        clear_off = abs(ego_d) >= cfg.LI_OVERTAKE_MIN_CLEAR_OFFSET
         ref_off = max(ego_d, cfg.LI_OVERTAKE_OFFSET * self._li_ot_scale)
         for ob in msg.obstacles:
-            if ob.type not in VEHICLE_TYPES and ob.type != ObstacleType.DYNAMIC:
+            if (ob.type not in VEHICLE_TYPES
+                    and ob.type != ObstacleType.DYNAMIC):
                 continue
             os_, od_ = project_signed_on_polyline(
                 route, cum,
                 Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
             ds = os_ - ego_s
+            if (not clear_off and 0.0 < ds < 30.0
+                    and abs(od_ - ego_d) < 2.6):
+                ob_speed = clamp(
+                    math.hypot(float(ob.vel_x), float(ob.vel_y)),
+                    0.0, cfg.LI_OVERTAKE_MAX_SPEED + 2.0)
+                room = max(0.0, ds - self._li_ot_clear_gap)
+                v_allow = ob_speed + li_approach_speed(
+                    room, cfg.LI_OVERTAKE_FOLLOW_DECEL)
+                target = min(target, max(0.0, v_allow))
             rel = od_ - ref_off
             if 0.0 < ds < 7.0 and abs(rel) < 2.0:
                 if self._li_ot_scale < 0.99:
@@ -4202,6 +4390,7 @@ class SingleCarController:
                 return 0.0, True
         return target, False
 
+    # [场景] 复杂路况超车 | 任务：生成向左绕行超车的横向偏移参考线
     def _li_overtake_path(
         self, msg: SimCarMsg, route: list[Vector3], cum: list[float],
         ego_s: float, ego_d: float, pos: Vector3, speed: float,
@@ -4209,15 +4398,19 @@ class SingleCarController:
     ) -> tuple[list[Vector3] | None, bool]:
         """li.py _overtake_path 的移植：锁存式左侧超车。
 
-        - 30m 外就判定是否可以超车；
-        - 左侧车道有车（含后方来车）就不超；
-        - 锁定 +3.3m 左偏，固定 12m 过渡（贴车时 4m）；
-        - 超车全程限速 8m/s（贴车时 4m/s）；
-        - 前车完全过去（后方 6m）后平滑回正。
+        - 30m 内判定是否可以超车，最小中心间距 7m；
+        - 左侧车道有车（含 20m 内后方来车）就不超；
+        - 锁定 +3.3m 左偏，自车位置开始横移、前方 ramp 米达到满偏移；
+          过渡长度 12m，贴车时按间距自适应缩短；
+        - 超车全程限速 8m/s（贴车时 2.5m/s）；
+        - 横移完成前保持纵向安全间距，不允许贴近被超车辆；
+        - 被超车辆完全落后 10m 后才平滑回正，避免切车头。
         """
         cfg = self.cfg
         self._li_ot_waiting = False
-        leads = find_li_leads(msg, cfg)
+        leads = find_li_leads(
+            msg, cfg, route=route, cum=cum,
+            ego_s=ego_s, ego_d=ego_d)
         lead = leads[0] if leads else None
 
         ref_yaw = (
@@ -4235,65 +4428,114 @@ class SingleCarController:
                 route, cum,
                 Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
             ds = os_ - ego_s
-            if -2.0 <= ds <= 40.0 and abs(od_) < 1.8:
+            # 回并前必须确认被超车辆已经落后足够距离：原来后边界只到 -2m，
+            # 刚超过车身就判「附近无车」并立即并线，会切到对方车头侧碰。
+            if (-cfg.LI_OVERTAKE_RETURN_BACK <= ds <= 40.0
+                    and abs(od_) < 1.8):
                 nearby = True
                 break
 
         if not self._li_ot_active:
             if lead is None:
+                self._li_block_reason = "no-lead"
                 return None, False
-            if lead.ds > cfg.LI_OVERTAKE_TRIGGER or lead.gap < 4.0:
+            if lead.ds > cfg.LI_OVERTAKE_TRIGGER:
+                self._li_block_reason = f"lead-far(ds={lead.ds:.1f})"
                 return None, False
-            # 用巡航速度判断前车是否慢，而不是已经跟车后的 target
-            if lead.speed > cfg.LI_OVERTAKE_CRUISE_SPEED - 1.0:
+            if lead.gap < cfg.LI_OVERTAKE_MIN_TRIGGER_GAP:
+                self._li_block_reason = f"too-close(gap={lead.gap:.1f})"
+                return None, False
+            # 用巡航速度判断前车是否慢，而不是已经跟车后的 target。
+            # 障碍速度偶发跳变，取「上报速度」与「间距变化估计速度」的
+            # 较小值，避免一辆实际很慢的车因为瞬时速度噪声被判成快车。
+            lead_v = float(lead.speed)
+            if self._li_lead_speed_f is not None:
+                lead_v = min(lead_v, self._li_lead_speed_f)
+            if lead_v > cfg.LI_OVERTAKE_CRUISE_SPEED - 1.0:
+                self._li_block_reason = f"lead-fast(v={lead_v:.1f})"
                 return None, False
 
-            # 左侧车道必须整段空出来（含后方来车，避免别车）
+            # 左侧车道必须整段空出来（含后方来车，避免别车）。
+            # 用道路弧长坐标判断车道，而不是按车头方向的直线投影：
+            # 弯道上同车道前车按车头投影会落到 side>1.2m，被误判成
+            # “左道有车”，结果永远不超车。
             occupied = False
+            blocker = ""
             for ob in msg.obstacles:
                 if (ob.type not in VEHICLE_TYPES
                         and ob.type != ObstacleType.DYNAMIC):
                     continue
-                dx = float(ob.pos_x) - pos.x
-                dy = float(ob.pos_y) - pos.y
-                forward = dx * cos_y + dy * sin_y
-                side = -dx * sin_y + dy * cos_y
-                if 1.2 < side < 5.5:
-                    if 0.0 <= forward <= 32.0:
+                os_, od_ = project_signed_on_polyline(
+                    route, cum,
+                    Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
+                ds = os_ - ego_s
+                rel_lat = od_ - ego_d
+                if not (1.2 < rel_lat < 5.5):
+                    continue
+                rv = (float(ob.vel_x) * cos_y
+                      + float(ob.vel_y) * sin_y)
+                # 正前方：32m 内直接判占位；更远处按 3s 内是否会
+                # 接近到 32m 内判断（含对向来车，避免并线后迎面撞）。
+                if 0.0 <= ds <= 60.0:
+                    closing = speed - rv
+                    if (ds <= 32.0
+                            or (closing > 0.5 and closing * 3.0 > ds)):
                         occupied = True
+                        blocker = (f"left-ahead(id={getattr(ob, 'id', '?')},"
+                                   f"ds={ds:.1f},lat={rel_lat:.1f})")
                         break
-                    if -12.0 <= forward < 0.0:
-                        ob_speed = math.hypot(
-                            float(ob.vel_x), float(ob.vel_y))
-                        if ob_speed > speed + 1.0:
-                            occupied = True
-                            break
+                # 左后方来车：检查范围 20m，相对速度更快就放弃。
+                if -cfg.LI_OVERTAKE_LEFT_REAR_CLEAR <= ds < 0.0:
+                    if rv > speed + 0.5:
+                        occupied = True
+                        blocker = (f"left-rear(id={getattr(ob, 'id', '?')},"
+                                   f"ds={ds:.1f})")
+                        break
             if occupied:
+                self._li_block_reason = blocker
                 return None, False
 
-            # 左道有空隙但离前车太近：先减速拉开，等 gap>=12m 再横移
-            if (lead.gap < 12.0 and lead.speed > 0.5
-                    and speed > lead.speed + 1.5):
+            # 左道有空隙但离前车太近：先减速拉开，等 gap 拉大再横移
+            if (lead.gap < 12.0 and lead_v > 0.5
+                    and speed > lead_v + 1.5):
                 self._li_ot_waiting = True
+                self._li_block_reason = f"waiting(gap={lead.gap:.1f})"
                 return None, False
 
-            tight = lead.gap < 10.0 and lead.speed < 0.5
-            self._li_ot_ramp = (
-                cfg.LI_OVERTAKE_TIGHT_RAMP if tight
-                else cfg.LI_OVERTAKE_RAMP
-            )
-            self._li_ot_speed_cap = (
-                cfg.LI_OVERTAKE_TIGHT_SPEED if tight
-                else cfg.LI_OVERTAKE_SPEED
-            )
+            # 过渡长度按触发间距自适应：间距大用 12m 平滑过渡；贴车
+            # （间距 < 16m 且前车几乎静止）用更短的过渡，保证在剩余
+            # 间距内完成横移，而不是等横移完成时已经贴上去了。
+            tight = lead.gap < 16.0 and lead_v < 1.0
+            if tight:
+                self._li_ot_ramp = clamp(
+                    lead.gap * 0.35,
+                    cfg.LI_OVERTAKE_TIGHT_RAMP,
+                    cfg.LI_OVERTAKE_RAMP,
+                )
+                self._li_ot_speed_cap = cfg.LI_OVERTAKE_TIGHT_SPEED
+            else:
+                self._li_ot_ramp = cfg.LI_OVERTAKE_RAMP
+                self._li_ot_speed_cap = cfg.LI_OVERTAKE_SPEED
+            # 横移完成前保留的纵向间距：给横移留出空间，同时不小于 5m
+            # 中心距（再小两车车身已经重叠）。
+            self._li_ot_clear_gap = clamp(
+                lead.gap - self._li_ot_ramp, 5.0,
+                cfg.LI_OVERTAKE_CLEAR_GAP)
+            # 偏移段从当前位置开始：offset_trajectory_lateral 会在
+            # [start-ramp, start] 内从 0 平滑过渡到满偏移，即自车位置
+            # 权重为 0、前方 ramp 米处达到满偏移。
             self._li_ot_active = True
             self._li_ot_scale = 1.0
             self._li_ot_last = now
             self._li_ot_route_start = ego_s + self._li_ot_ramp
             self._li_ot_route_end = min(cum[-1], ego_s + 130.0)
+            self._li_block_reason = (
+                f"overtaking(gap={lead.gap:.1f},ramp={self._li_ot_ramp:.1f})")
             print(f"[复杂路况超车] 前车 "
                   f"#{getattr(lead.obstacle, 'id', '?')} "
-                  f"gap={lead.gap:.1f}m speed={lead.speed:.1f}")
+                  f"gap={lead.gap:.1f}m speed={lead.speed:.1f} "
+                  f"ramp={self._li_ot_ramp:.1f}m "
+                  f"cap={self._li_ot_speed_cap:.1f}m/s")
 
         if self._li_ot_active:
             if nearby:
@@ -4327,6 +4569,7 @@ class SingleCarController:
 
         return self._li_build_offset(route), self._li_ot_active
 
+    # [场景] 复杂路况超车 | 任务：按触发距离/回并条件生成横向偏移量
     def _li_build_offset(
         self, route: list[Vector3],
     ) -> list[Vector3] | None:
@@ -4339,12 +4582,48 @@ class SingleCarController:
         return offset_trajectory_lateral(
             route, start, end, offset, ramp=self._li_ot_ramp)
 
+    # [场景] 复杂路况超车 | 任务：用车身矩形间距做最后一层防碰撞保护
+    def _li_body_guard(self, msg: SimCarMsg, route: list[Vector3],
+                       cum: list[float], ego_s: float,
+                       ego_d: float) -> float:
+        """返回自车实际走廊内前向车辆的最近车身矩形间距 m。
+
+        只统计自车**实际**横向位置 ±2.2m 内的障碍物：已经并到左道时，
+        被超车辆横向相差 3m 以上，不会被误判成障碍；横移没完成时它仍
+        在走廊内，用它做最后一道刹停保护。
+        """
+        pos = ego_pos(msg)
+        yaw = ego_yaw_rad(msg)
+        best = float("inf")
+        for ob in msg.obstacles:
+            if (ob.type not in VEHICLE_TYPES
+                    and ob.type != ObstacleType.DYNAMIC):
+                continue
+            os_, od_ = project_signed_on_polyline(
+                route, cum,
+                Vector3(float(ob.pos_x), float(ob.pos_y), 0.0))
+            ds = os_ - ego_s
+            # 走廊取 2.0m（≈两车半宽之和）：相邻车道并行的车横向通常
+            # ≥2.5m，不会被误判成碰撞风险而触发幽灵刹车。
+            if not (-2.0 < ds < 12.0 and abs(od_ - ego_d) < 2.0):
+                continue
+            best = min(best, self._oriented_rect_gap(msg, pos, yaw, ob))
+        return best
+
+    # [场景] 复杂路况超车 | 任务：偏移参考线跟踪+跟车约束+终点车道自检
     def _control_li_overtake(self, msg: SimCarMsg) -> VehicleControl:
         """复杂路况超车（移植自 li.py 的 OVERTAKE 分支）。
 
         与 li.py 一致，不建独立状态机：按静态路线 13m/s 巡航；前方
         同车道慢车且左侧有空隙时锁存 +3.3m 左偏超车，超车限速 8m/s；
-        未超车时按 6m 跟车，超车中只对目标车道正前方近车制动。
+        未超车时按 6m 跟车。
+
+        防碰撞分四层：
+        ① 触发前检查左道（含 20m 内后方来车）是否真的空；
+        ② 从当前位置立即开始横移，过渡长度随间距自适应；
+        ③ 横移未完成前按实际横向位置保持纵向安全间距，并叠加横移
+           进度转向反馈；横移完成后才允许加速超越；
+        ④ 车身矩形间距 < 1.0m 立即降速、< 0.3m 全力制动。
         """
         route: list[Vector3] = []
         if self._static is not None and len(self._static.route) >= 2:
@@ -4372,6 +4651,21 @@ class SingleCarController:
             msg, route, cum, ego_s, ego_d, speed, target, now)
         if hold:
             target = 0.0
+        # 最后一层防碰撞：按车身矩形间距判断，横移没完成时被超车辆仍在
+        # 自车走廊内；间距过小立即刹停，避免贴车/追尾。
+        body_gap = self._li_body_guard(msg, route, cum, ego_s, ego_d)
+
+        # 每 0.5s 输出一次超车遥测：横向进度、跟车间距、目标速度、
+        # 车身间距，便于赛后定位「碰撞前横移是否完成」。
+        if now - self._li_log_t >= 0.5:
+            self._li_log_t = now
+            gap_txt = ("-" if self._li_gap_f is None
+                       else f"{self._li_gap_f:.1f}")
+            print(f"[复杂路况超车] active={self._li_ot_active} "
+                  f"scale={self._li_ot_scale:.2f} "
+                  f"ego_d={ego_d:+.2f}m gap={gap_txt}m "
+                  f"target={target:.1f} body_gap={body_gap:.2f}m "
+                  f"reason={self._li_block_reason}")
 
         steer_traj = override
         if steer_traj is None:
@@ -4397,7 +4691,7 @@ class SingleCarController:
         else:
             self._last_end_distance = float("inf")
 
-        return self._control_speed_regulated(
+        vc = self._control_speed_regulated(
             msg,
             target,
             u_turn=False,
@@ -4409,7 +4703,37 @@ class SingleCarController:
             line_bias_gain=0.15,
         )
 
+        # 横移进度反馈：纯追踪在长过渡段会切内角，实际横移常落后参考线；
+        # 按「目标偏移 - 实际偏移」补一点左转（负值 = 左转），保证追上
+        # 被超车辆之前横向已经让出足够空间。
+        if overtaking and self._li_ot_scale > 0.5:
+            # 参考线在当前弧长处应有的横向偏移：从触发点(权重 0) 沿
+            # ramp 平滑升到满偏移，与实际位置比较才是正确的滞后量。
+            trigger_s = self._li_ot_route_start - self._li_ot_ramp
+            u = clamp((ego_s - trigger_s) / max(self._li_ot_ramp, 1e-6),
+                      0.0, 1.0)
+            weight = u * u * (3.0 - 2.0 * u)
+            desired = (self.cfg.LI_OVERTAKE_OFFSET
+                       * self._li_ot_scale * weight)
+            err_lat = desired - max(0.0, ego_d)
+            if err_lat > 0.05:
+                corr = min(
+                    self.cfg.LI_OVERTAKE_LAT_FB_MAX,
+                    self.cfg.LI_OVERTAKE_LAT_FB_GAIN * err_lat,
+                )
+                vc.steering = clamp(vc.steering - corr, -1.0, 1.0)
+
+        # 车身间距硬保护：接触前全力制动（安全优先于完成时间）。
+        if body_gap < self.cfg.LI_OVERTAKE_BODY_STOP_GAP:
+            vc.throttle = 0.0
+            vc.brake = 1.0
+        elif body_gap < self.cfg.LI_OVERTAKE_BODY_SLOW_GAP:
+            vc.throttle = 0.0
+            vc.brake = max(vc.brake, 0.40)
+        return vc
+
     # ---------- 环岛驶入、驶出专项控制 ----------
+    # [场景] 环岛驶入、驶出 | 任务：按环道曲率限速并在出环后加速
     def _roundabout_target_speed(self, msg: SimCarMsg) -> float:
         """环岛目标速度：环道曲率限速 + 限速牌 + 上限 8m/s。
 
@@ -4422,21 +4746,14 @@ class SingleCarController:
         yaw = ego_yaw_rad(msg)
         self._detect_speed_limit(msg, pos, yaw)
 
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.ROUNDABOUT_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.ROUNDABOUT_CURVE_LOOKAHEAD,
-                max(msg.main_vehicle.speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.ROUNDABOUT_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.ROUNDABOUT_SPEED
+        horizon = max(
+            self.cfg.ROUNDABOUT_CURVE_LOOKAHEAD,
+            max(msg.main_vehicle.speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.ROUNDABOUT_SPEED,
+            self.cfg.ROUNDABOUT_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         limit = self._control_limit_kmh
         margin = max(
@@ -4460,6 +4777,7 @@ class SingleCarController:
             v_sign,
         )
 
+    # [场景] 环岛驶入、驶出 | 任务：曲率限速+禁压线偏置+硬速度上限
     def _control_roundabout(self, msg: SimCarMsg) -> VehicleControl:
         raw_target = self._roundabout_target_speed(msg)
         sign_hard = max(
@@ -4482,6 +4800,7 @@ class SingleCarController:
         return vc
 
     # ---------- 辅路驶入、驶出专项控制 ----------
+    # [场景] 辅路驶入、驶出 | 任务：按辅路轨迹曲率限速并保留限速牌约束
     def _auxiliary_target_speed(self, msg: SimCarMsg) -> float:
         """辅路目标速度：弯道曲率限速 + 10m/s 上限。
 
@@ -4498,21 +4817,14 @@ class SingleCarController:
         if ep is not None and self._end_lane_id is None:
             self._end_lane_id = self._nearest_lane_id(ep)
 
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.AUXILIARY_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.AUXILIARY_CURVE_LOOKAHEAD,
-                max(msg.main_vehicle.speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.AUXILIARY_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.AUXILIARY_SPEED
+        horizon = max(
+            self.cfg.AUXILIARY_CURVE_LOOKAHEAD,
+            max(msg.main_vehicle.speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.AUXILIARY_SPEED,
+            self.cfg.AUXILIARY_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         if ep is not None:
             d = distance_2d(pos, ep)
@@ -4535,6 +4847,7 @@ class SingleCarController:
             v_sign,
         )
 
+    # [场景] 辅路驶入、驶出 | 任务：低速通过辅路+禁压线安全层+终点自检
     def _control_auxiliary(self, msg: SimCarMsg) -> VehicleControl:
         raw_target = self._auxiliary_target_speed(msg)
         sign_hard = max(
@@ -4557,6 +4870,7 @@ class SingleCarController:
         return vc
 
     # ---------- 车辆汇入专项控制 ----------
+    # [场景] 车辆汇入 | 任务：把周围车辆投影成同路径前车并收敛汇入速度
     def _merge_traffic_speed(self, msg: SimCarMsg, pos: Vector3) -> float:
         """把周围车辆投影到推荐轨迹上，返回汇入/跟车的目标速度上限。
 
@@ -4632,6 +4946,7 @@ class SingleCarController:
         self._merge_min_front_gap = min(self._merge_min_front_gap, min_gap)
         return cap
 
+    # [场景] 车辆汇入 | 任务：合并曲率、限速牌、主路车流约束得到目标速度
     def _merge_target_speed(self, msg: SimCarMsg) -> float:
         """汇入目标速度：曲率限速 + 限速牌 + 前车/主路车辆间距约束。
 
@@ -4654,21 +4969,14 @@ class SingleCarController:
                 and ego_road == self._merge_end_road_id):
             self._merge_joined = True
 
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.MERGE_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.MERGE_CURVE_LOOKAHEAD,
-                max(msg.main_vehicle.speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.MERGE_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.MERGE_SPEED
+        horizon = max(
+            self.cfg.MERGE_CURVE_LOOKAHEAD,
+            max(msg.main_vehicle.speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.MERGE_SPEED,
+            self.cfg.MERGE_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         # 默认 60km/h：目标速度低于限速，硬上限再留 3km/h 余量
         limit = self._control_limit_kmh
@@ -4695,6 +5003,7 @@ class SingleCarController:
             v_traffic,
         )
 
+    # [场景] 车辆汇入 | 任务：沿推荐轨迹完成加速车道→主路汇入并自检终点道路
     def _control_merge(self, msg: SimCarMsg) -> VehicleControl:
         raw_target = self._merge_target_speed(msg)
         sign_hard = max(
@@ -4718,6 +5027,7 @@ class SingleCarController:
         return vc
 
     # ---------- 车辆切出专项控制 ----------
+    # [场景] 车辆切出 | 任务：判断前方路径偏转方向，用于提前打转向灯
     def _path_turn_direction(self, msg: SimCarMsg,
                              horizon: float = 15.0) -> int:
         """推荐轨迹前方 horizon 米内的偏转方向：+1 左 / -1 右 / 0 直行。
@@ -4750,6 +5060,7 @@ class SingleCarController:
             return -1
         return 0
 
+    # [场景] 车辆切出 | 任务：横向偏差大时主动降速回正，按曲率限速切出
     def _cutout_target_speed(self, msg: SimCarMsg) -> float:
         """车辆切出目标速度：曲率限速 + 限速牌 + 横向偏差降速。
 
@@ -4762,21 +5073,14 @@ class SingleCarController:
         yaw = ego_yaw_rad(msg)
         self._detect_speed_limit(msg, pos, yaw)
 
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.CUTOUT_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.CUTOUT_CURVE_LOOKAHEAD,
-                max(msg.main_vehicle.speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.CUTOUT_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.CUTOUT_SPEED
+        horizon = max(
+            self.cfg.CUTOUT_CURVE_LOOKAHEAD,
+            max(msg.main_vehicle.speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.CUTOUT_SPEED,
+            self.cfg.CUTOUT_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         limit = self._control_limit_kmh
         margin = max(
@@ -4804,6 +5108,7 @@ class SingleCarController:
             target = min(target, self.cfg.CUTOUT_SLOW_SPEED)
         return target
 
+    # [场景] 车辆切出 | 任务：沿推荐轨迹驶离原道路，低横向加速度+终点自检
     def _control_cutout(self, msg: SimCarMsg) -> VehicleControl:
         """车辆切出：沿推荐轨迹驶离原道路，进入另一条道路。
 
@@ -4842,6 +5147,7 @@ class SingleCarController:
         return vc
 
     # ---------- 上下坡驻车专项控制 ----------
+    # [场景] 上下坡驻车 | 任务：v=sqrt(2ad) 停车曲线接近驻车点，末段蠕行
     def _hill_park_target_speed(self, msg: SimCarMsg) -> float:
         """按剩余距离生成停车曲线 v=sqrt(2*a*d)，上限 8m/s。"""
         ep = self._target_point(msg)
@@ -4859,6 +5165,7 @@ class SingleCarController:
             v_stop,
         )
 
+    # [场景] 上下坡驻车 | 任务：驻车点在相邻车道时改写目标点位置
     def _hill_start_lane_override(self, msg: SimCarMsg, pos: Vector3,
                                   yaw: float,
                                   traj: list[Vector3]):
@@ -4882,6 +5189,7 @@ class SingleCarController:
         return offset_trajectory_lateral(
             traj, start, total, offset, ramp=ramp)
 
+    # [场景] 上下坡驻车 | 任务：规划起步变道到驻车点所在车道
     def _plan_hill_start_lane(self, msg: SimCarMsg, pos: Vector3,
                               yaw: float, traj: list[Vector3]):
         self._hill_lane_offset = None
@@ -4930,6 +5238,7 @@ class SingleCarController:
               f"横向偏移={target_off:+.2f}m "
               f"过渡={self.cfg.HILL_PARK_LANE_RAMP:.0f}m")
 
+    # [场景] 上下坡驻车 | 任务：低速接近驻车点，停稳后锁存刹车保持 5s
     def _control_hill_park(self, msg: SimCarMsg) -> VehicleControl:
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
@@ -5145,6 +5454,7 @@ class SingleCarController:
         return vc
 
     # ---------- 泊车/超车通用辅助 ----------
+    # [通用] 禁压线遥测 | 任务：记录车身边缘到禁压线的最小余量
     def _record_line_margin(self, msg: SimCarMsg, pos: Vector3):
         """记录最近禁压线余量（低速泊车段手动控制时使用）。"""
         if self._line_index is None:
@@ -5158,95 +5468,7 @@ class SingleCarController:
         self._min_line_clearance = min(self._min_line_clearance, clearance)
         self._min_body_margin = min(self._min_body_margin, body_margin)
 
-    def _parking_footprint_inside(self, msg: SimCarMsg, pos: Vector3,
-                                  yaw: float, slot, axis: float,
-                                  margin: float) -> bool:
-        """检查自车四角是否完整落在车位框线内。"""
-        if slot is None:
-            return True
-        slot_l = getattr(slot, "length", 0.0) or 0.0
-        slot_w = getattr(slot, "width", 0.0) or 0.0
-        if slot_l <= 0.0 or slot_w <= 0.0:
-            return True
-        half_l = 0.5 * slot_l
-        half_w = 0.5 * slot_w
-        ego_l = max(1.0, msg.main_vehicle.length)
-        ego_w = max(1.0, msg.main_vehicle.width)
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        cos_a, sin_a = math.cos(axis), math.sin(axis)
-        for sx in (-1.0, 1.0):
-            for sy in (-1.0, 1.0):
-                # 自车四角（自车坐标系）
-                lx = sx * ego_l * 0.5
-                ly = sy * ego_w * 0.5
-                cx = pos.x + cos_y * lx - sin_y * ly
-                cy = pos.y + sin_y * lx + cos_y * ly
-                dx = cx - slot.pos_x
-                dy = cy - slot.pos_y
-                along = dx * cos_a + dy * sin_a
-                lateral = -dx * sin_a + dy * cos_a
-                if (abs(along) > half_l - margin
-                        or abs(lateral) > half_w - margin):
-                    return False
-        return True
-
-    def _vp_lateral_limit(self, msg: SimCarMsg, slot) -> float:
-        """车位内允许的停车横向偏差。
-
-        规则只要求“驶进可用车位”，因此以车位框线为准：左右各可
-        偏移 (slot_width - ego_width)/2 - margin。车位尺寸缺失时
-        退回配置的保守值。固定 0.35m 阈值会让 0.38m 的正常入库
-        永远判不成停稳。
-        """
-        if slot is not None:
-            slot_w = getattr(slot, "width", 0.0) or 0.0
-            ego_w = max(1.0, msg.main_vehicle.width)
-            if slot_w > ego_w:
-                geometric = (
-                    0.5 * (slot_w - ego_w)
-                    - self.cfg.VERTICAL_PARK_SLOT_MARGIN
-                )
-                # 不只看“不压线”，还要留出垂直停正的横向余量
-                return max(
-                    0.10,
-                    min(self.cfg.VERTICAL_PARK_LATERAL_TOL, geometric),
-                )
-        return self.cfg.VERTICAL_PARK_LATERAL_TOL
-
-    def _find_parking_slot(self, msg: SimCarMsg, ep: Vector3 | None):
-        """选择离场景终点最近且未被占用的 PARKING_SLOT。"""
-        slots = [
-            ob for ob in msg.obstacles
-            if ob.type == ObstacleType.PARKING_SLOT
-        ]
-        if not slots:
-            return None
-        vehicle_types = {
-            ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
-            ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
-        }
-        ref = ep if ep is not None else ego_pos(msg)
-        best = None
-        best_d = float("inf")
-        for slot in slots:
-            occupied = False
-            for ob in msg.obstacles:
-                if ob.type not in vehicle_types:
-                    continue
-                if math.hypot(
-                        ob.pos_x - slot.pos_x,
-                        ob.pos_y - slot.pos_y,
-                ) <= self.cfg.VERTICAL_PARK_SLOT_OCCUPIED_DIST:
-                    occupied = True
-                    break
-            if occupied:
-                continue
-            d = distance_2d(ref, Vector3(slot.pos_x, slot.pos_y, 0.0))
-            if d < best_d:
-                best = slot
-                best_d = d
-        return best
-
+    # [泊车] 碰撞检测 | 任务：计算自车与有向矩形障碍物的间距
     def _oriented_rect_gap(self, msg: SimCarMsg, pos: Vector3,
                            yaw: float, ob) -> float:
         """自车与障碍物两个有向矩形之间的最小车身边缘距离。"""
@@ -5256,6 +5478,7 @@ class SingleCarController:
         ob_w = getattr(ob, "width", 0.0) or 1.8
         ob_yaw = -math.radians(getattr(ob, "ori_z", 0.0))
 
+        # [泊车] 碰撞检测 | 任务：判断采样点是否落在障碍物车身矩形内
         def point_rect(px, py, cx, cy, cyaw, half_l, half_w):
             dx = px - cx
             dy = py - cy
@@ -5295,6 +5518,7 @@ class SingleCarController:
     # 垂直车道泊车场景现在走 controller6 的 _control_park_vertical 流程
     # （_park_vertical_*，见文件末尾）。以下 _vp_* 方法不再被分派，
     # 只有 _vp_lane_direction 仍被平行泊车 _pp_lane_frame 调用。
+    # [场景] 平行车道泊车（旧管线复用） | 任务：取车道前进方向，优先推荐轨迹切向
     def _vp_lane_direction(self, msg: SimCarMsg, pos: Vector3,
                            yaw: float) -> Vector3:
         """取自车所在车道的前进方向：优先推荐轨迹切向，其次车头方向。"""
@@ -5314,587 +5538,7 @@ class SingleCarController:
                 return Vector3(dx, dy, 0.0)
         return Vector3(math.cos(yaw), math.sin(yaw), 0.0)
 
-    def _vp_lane_geometry(self, C: Vector3, yaw: float):
-        """找车位中心最近的静态车道中心线。
-
-        返回 ``(A0, D, lane_width, border_pts)``：
-        A0 为车位中心在车道中心线上的垂足；D 为与自车同向的车道切向；
-        border_pts 为车道靠对向一侧的边界点列（优先中线/双黄实线）。
-        没有静态车道数据时返回 None。
-        """
-        if self._static is None:
-            return None
-        best_d2 = float("inf")
-        best = None
-        for road in self._static.roads:
-            for lane in road.lanes:
-                pts = getattr(lane, "path_points", []) or []
-                for i in range(len(pts) - 1):
-                    a, b = pts[i], pts[i + 1]
-                    d2, qx, qy = point_segment_closest(
-                        C.x, C.y, a.x, a.y, b.x, b.y
-                    )
-                    if d2 >= best_d2:
-                        continue
-                    seg = math.hypot(b.x - a.x, b.y - a.y)
-                    if seg <= 1e-6:
-                        continue
-                    best_d2 = d2
-                    best = (
-                        Vector3(qx, qy, 0.0),
-                        (b.x - a.x) / seg, (b.y - a.y) / seg,
-                        getattr(lane, "width", 0.0) or 0.0,
-                        lane,
-                    )
-        if best is None or best_d2 > 400.0:
-            return None
-
-        A0, dx, dy, width, lane = best
-        if dx * math.cos(yaw) + dy * math.sin(yaw) < 0.0:
-            dx, dy = -dx, -dy
-        D = Vector3(dx, dy, 0.0)
-
-        # 双实线/中线通常在车道远离车位的一侧；在禁压边界里取离
-        # 车位中心最远的一条，避免误把车位入口的边线当成中线。
-        candidates = []
-        for border in (lane.left_border, lane.right_border):
-            btype = getattr(border, "type", None)
-            if btype not in FORBIDDEN_LINE_TYPES:
-                continue
-            pts = getattr(border, "path_points", []) or []
-            if not pts:
-                continue
-            mid = pts[len(pts) // 2]
-            d = math.hypot(mid.x - C.x, mid.y - C.y)
-            candidates.append((btype, d, [(p.x, p.y) for p in pts]))
-        # 优先中线（双黄线）；没有中线时取离车位最远的一条边界。
-        mids = [c for c in candidates if c[0] == LineType.MIDDLE_LINE]
-        if mids:
-            border_pts = mids[0][2]
-        elif candidates:
-            border_pts = max(candidates, key=lambda item: item[1])[2]
-        else:
-            border_pts = []
-        return A0, D, width, border_pts
-
-    def _log_vertical_park(self, msg: SimCarMsg, pos: Vector3, yaw: float,
-                           dC: float, min_clear: float, slot) -> None:
-        """每秒写入实际运行日志，便于回放泊车过程。"""
-        t = msg.scene_status.used_time
-        if t - self._vp_log_t < 1.0:
-            return
-        self._vp_log_t = t
-        slot_text = (
-            f"({slot.pos_x:.1f},{slot.pos_y:.1f})"
-            if slot is not None else "none"
-        )
-        logging.info(
-            "[垂直车道泊车调试] t=%.1f x=%.2f y=%.2f yaw=%.1f v=%.2f "
-            "a=%+.2f max|a|=%.2f phase=%s planned=%s slot=%s "
-            "D=(%.2f,%.2f) offset=%.2f dC=%.2f car_clear=%.2f "
-            "line_clear=%.2f rev_max=%.2f holds=%.1f",
-            t, pos.x, pos.y, math.degrees(yaw),
-            msg.main_vehicle.speed, self._accel_f,
-            self._max_abs_accel, self._vp_phase, self._vp_planned,
-            slot_text, self._vp_D.x if self._vp_D else 0.0,
-            self._vp_D.y if self._vp_D else 0.0,
-            self._vp_lane_offset, dC, min_clear,
-            self._vp_left_line_clearance(msg, pos, yaw),
-            self._vp_max_reverse_speed * 3.6, self._vp_hold_time,
-        )
-
-    def _vp_left_line_clearance(self, msg: SimCarMsg, pos: Vector3,
-                                yaw: float) -> float:
-        """自车四角到双实线/中线的最小距离 m。"""
-        pts = self._vp_left_line_pts
-        if len(pts) < 2:
-            return float("inf")
-        ego_l = max(1.0, msg.main_vehicle.length)
-        ego_w = max(1.0, msg.main_vehicle.width)
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        best = float("inf")
-        for sx in (-1.0, 1.0):
-            for sy in (-1.0, 1.0):
-                px = pos.x + cos_y * sx * ego_l * 0.5 \
-                    - sin_y * sy * ego_w * 0.5
-                py = pos.y + sin_y * sx * ego_l * 0.5 \
-                    + cos_y * sy * ego_w * 0.5
-                for a, b in zip(pts, pts[1:]):
-                    d2, _, _ = point_segment_closest(
-                        px, py, a[0], a[1], b[0], b[1]
-                    )
-                    if d2 < best:
-                        best = d2
-        return math.sqrt(best) if math.isfinite(best) else float("inf")
-
-    # ---------- 垂直泊车：从 controller0 移植的圆弧/贝塞尔规划 ----------
-    def _vp_neighbors(self, msg: SimCarMsg, C: Vector3):
-        """目标车位附近的同排停放车辆。"""
-        out = []
-        for ob in msg.obstacles:
-            if ob.type not in VEHICLE_TYPES:
-                continue
-            if math.hypot(ob.pos_x - C.x, ob.pos_y - C.y) > 12.0:
-                continue
-            out.append(ob)
-        return out
-
-    def _vp_path_clearance(self, msg: SimCarMsg, pts):
-        """路径上车身与邻车的带符号矩形余量（负值=重叠）。"""
-        C = self._vp_C
-        if C is None:
-            return float("inf")
-        vehicles = self._vp_neighbors(msg, C)
-        if not vehicles or len(pts) < 2:
-            return float("inf")
-        best = float("inf")
-        n = len(pts)
-        for i, (x, y) in enumerate(pts):
-            j, k = max(0, i - 1), min(n - 1, i + 1)
-            hx, hy = pts[k][0] - pts[j][0], pts[k][1] - pts[j][1]
-            norm = math.hypot(hx, hy)
-            if norm < 1e-9:
-                continue
-            yaw_i = math.atan2(hy, hx)
-            p = Vector3(x, y, 0.0)
-            for ob in vehicles:
-                best = min(
-                    best,
-                    self._pp_signed_rect_gap(msg, p, yaw_i, ob),
-                )
-        return best
-
-    def _vp_path_line_clearance(self, pts) -> float:
-        """路径上车身四角到黄实线的最小距离 m。"""
-        line = self._vp_left_line_pts
-        if len(line) < 2 or len(pts) < 2:
-            return float("inf")
-        best = float("inf")
-        n = len(pts)
-        # 使用最近一帧的车身尺寸；规划时 msg 由调用方传入
-        ego_l = max(1.0, self._vp_ego_len)
-        ego_w = max(1.0, self._vp_ego_wid)
-        for i, (x, y) in enumerate(pts):
-            j, k = max(0, i - 1), min(n - 1, i + 1)
-            hx, hy = pts[k][0] - pts[j][0], pts[k][1] - pts[j][1]
-            norm = math.hypot(hx, hy)
-            if norm < 1e-9:
-                continue
-            corners = rect_corners(
-                x, y, hx / norm, hy / norm, ego_l * 0.5, ego_w * 0.5,
-            )
-            for px, py in corners:
-                for a, b in zip(line, line[1:]):
-                    d2, _, _ = point_segment_closest(
-                        px, py, a[0], a[1], b[0], b[1],
-                    )
-                    best = min(best, math.sqrt(d2))
-        return best
-
-    def _vp_path_slot_clearance(self, pts, C: Vector3,
-                                into: Vector3) -> float:
-        """路径上车身到目标车位两侧标线的最小余量 m。"""
-        slot = self._vp_slot
-        if slot is None:
-            return float("inf")
-        sl = max(float(getattr(slot, "length", 0.0) or 0.0), 0.0)
-        sw = max(float(getattr(slot, "width", 0.0) or 0.0), 0.0)
-        half_w = (0.5 * min(sl, sw)) if min(sl, sw) > 0.0 else 1.25
-        ego_wid = max(1.0, self._vp_ego_wid)
-        best = float("inf")
-        nx, ny = -into.y, into.x
-        n = len(pts)
-        for i, (x, y) in enumerate(pts):
-            depth = (x - C.x) * into.x + (y - C.y) * into.y
-            if depth < -0.05:
-                continue
-            lat = abs((x - C.x) * nx + (y - C.y) * ny)
-            # 车身中心在车位口附近时，用中心点到侧线的距离近似；
-            # 已进入车位后再扣掉车身半宽。
-            margin = half_w - lat
-            if depth > 0.5:
-                margin -= ego_wid * 0.5
-            best = min(best, margin)
-        return best
-
-    def _vp_shift_rear_path(self, pts):
-        """把车辆中心路径平移「中心到后轴距离」，得到后轴轨迹。"""
-        off = self.cfg.VERTICAL_PARK_REAR_AXLE_OFFSET
-        out = []
-        n = len(pts)
-        for i, (x, y) in enumerate(pts):
-            j, k = max(0, i - 1), min(n - 1, i + 1)
-            dx, dy = pts[k][0] - pts[j][0], pts[k][1] - pts[j][1]
-            m = math.hypot(dx, dy)
-            if m < 1e-9:
-                out.append((x, y))
-            else:
-                out.append((x + dx / m * off, y + dy / m * off))
-        return out
-
-    def _vp_arc_path(self, msg: SimCarMsg, pos: Vector3, yaw: float,
-                     C: Vector3, into: Vector3, vehicles):
-        """解析法生成「直线→圆弧→直线」倒车路径（controller0）。"""
-        ux, uy = -into.x, -into.y          # 车位 → 车道（车头最终朝向）
-        nu = math.hypot(ux, uy)
-        if nu < 1e-6:
-            return None
-        ux, uy = ux / nu, uy / nu
-        vx, vy = -uy, ux
-        du = (pos.x - C.x) * ux + (pos.y - C.y) * uy
-        dv = (pos.x - C.x) * vx + (pos.y - C.y) * vy
-        rx, ry = -math.cos(yaw), -math.sin(yaw)
-        e0 = (rx * ux + ry * uy, rx * vx + ry * vy)
-        ne = math.hypot(*e0)
-        if ne < 1e-6:
-            return None
-        e0 = (e0[0] / ne, e0[1] / ne)
-        e1 = (-1.0, 0.0)
-        delta = norm_angle(
-            math.atan2(e1[1], e1[0]) - math.atan2(e0[1], e0[0])
-        )
-        if not (math.radians(25.0) <= abs(delta) <= math.radians(155.0)):
-            return None
-        sign = 1.0 if delta >= 0.0 else -1.0
-        l0 = (-e0[1], e0[0])
-        ca, sa = math.cos(delta), math.sin(delta)
-        ld = (l0[0] * ca - l0[1] * sa, l0[0] * sa + l0[1] * ca)
-        det = e0[0] * e1[1] - e1[0] * e0[1]
-        if abs(det) < 1e-6:
-            return None
-
-        curv_max = max(self.cfg.VERTICAL_PARK_MAX_CURV, 1e-6)
-        r_min = max(
-            self.cfg.VERTICAL_PARK_ARC_RADIUS_MIN,
-            1.0 / curv_max,
-        )
-        r_max = min(
-            self.cfg.VERTICAL_PARK_ARC_R_MAX,
-            max(r_min, max(du, -dv) + 0.4),
-        )
-        steps = max(1, int(round((r_max - r_min) / 0.15)))
-        best = None
-        for k in range(steps + 1):
-            R = r_min + (r_max - r_min) * k / steps
-            adx = sign * R * (l0[0] - ld[0])
-            ady = sign * R * (l0[1] - ld[1])
-            Dx, Dy = -du - adx, -dv - ady
-            s0 = (Dx * e1[1] - e1[0] * Dy) / det
-            s1 = (e0[0] * Dy - Dx * e0[1]) / det
-            if s0 < -0.02 or s1 < -0.02:
-                continue
-            s0, s1 = max(0.0, s0), max(0.0, s1)
-            local = []
-            n0 = max(1, int(math.ceil(s0 / 0.10)))
-            for i in range(n0 + 1):
-                t = s0 * i / n0
-                local.append((du + e0[0] * t, dv + e0[1] * t))
-            p1 = local[-1]
-            icx = p1[0] + sign * R * l0[0]
-            icy = p1[1] + sign * R * l0[1]
-            bx, by = -sign * R * l0[0], -sign * R * l0[1]
-            n_arc = max(2, int(math.ceil(abs(delta) * R / 0.10)))
-            for i in range(1, n_arc + 1):
-                a = delta * i / n_arc
-                c, s = math.cos(a), math.sin(a)
-                local.append((
-                    icx + bx * c - by * s,
-                    icy + bx * s + by * c,
-                ))
-            p2 = local[-1]
-            n1 = max(1, int(math.ceil(s1 / 0.10)))
-            for i in range(1, n1 + 1):
-                t = s1 * i / n1
-                local.append((p2[0] + e1[0] * t, p2[1] + e1[1] * t))
-            pts = [
-                (C.x + ux * p[0] + vx * p[1],
-                 C.y + uy * p[0] + vy * p[1])
-                for p in local
-            ]
-            length = sum(
-                math.hypot(pts[i][0] - pts[i - 1][0],
-                           pts[i][1] - pts[i - 1][1])
-                for i in range(1, len(pts))
-            )
-            if length > self.cfg.VERTICAL_PARK_MAX_PATH_DIST:
-                continue
-            curv = 1.0 / R
-            clear = self._vp_path_clearance(msg, pts)
-            line_clear = self._vp_path_line_clearance(pts)
-            slot_clear = self._vp_path_slot_clearance(pts, C, into)
-            feasible = (
-                curv <= self.cfg.VERTICAL_PARK_MAX_CURV
-                and clear >= self.cfg.VERTICAL_PARK_MIN_CLEAR
-                and line_clear >= self.cfg.VERTICAL_PARK_LINE_CLEAR
-            )
-            key = (
-                (1 if feasible else 0), min(clear, line_clear),
-                clear, line_clear, slot_clear, -curv,
-            )
-            if best is None or key > best[0]:
-                best = (
-                    key, pts, length, curv, clear, line_clear,
-                    slot_clear, feasible,
-                    f"圆弧R={R:.2f}m s0={s0:.2f} s1={s1:.2f}",
-                )
-        return best
-
-    def _vp_bezier_path(self, msg: SimCarMsg, pos: Vector3, yaw: float,
-                        C: Vector3, into: Vector3, vehicles):
-        """三次贝塞尔兜底路径。"""
-        p0 = (pos.x, pos.y)
-        p3 = (C.x, C.y)
-        span = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
-        nose = (-into.x, -into.y)
-        bx, by = -math.cos(yaw), -math.sin(yaw)
-        ex, ey = -nose[0], -nose[1]
-        tail = min(2.75, max(1.0, 0.35 * span))
-        p3c = (p3[0] + nose[0] * tail, p3[1] + nose[1] * tail)
-        tail_steps = max(1, int(math.ceil(tail / 0.10)))
-        best = None
-        scale = max(1.0, span / 8.0)
-        d0_list = tuple(
-            round(2.0 * scale * f, 2)
-            for f in (1.0, 1.2, 1.4, 1.6, 1.8)
-        )
-        d3_list = tuple(
-            round(1.6 * scale * f, 2)
-            for f in (1.0, 1.25, 1.5, 1.75, 2.0)
-        )
-        for d0 in d0_list:
-            for d3 in d3_list:
-                p1 = (p0[0] + bx * d0, p0[1] + by * d0)
-                p2 = (p3c[0] - ex * d3, p3c[1] - ey * d3)
-                pts = cubic_bezier_path(p0, p1, p2, p3c, steps=64)
-                for k in range(1, tail_steps + 1):
-                    r = k / tail_steps
-                    pts.append((
-                        p3c[0] + ex * tail * r,
-                        p3c[1] + ey * tail * r,
-                    ))
-                length = sum(
-                    math.hypot(pts[i][0] - pts[i - 1][0],
-                               pts[i][1] - pts[i - 1][1])
-                    for i in range(1, len(pts))
-                )
-                if length > self.cfg.VERTICAL_PARK_MAX_PATH_DIST:
-                    continue
-                curv = polyline_max_curvature(pts)
-                clear = self._vp_path_clearance(msg, pts)
-                line_clear = self._vp_path_line_clearance(pts)
-                slot_clear = self._vp_path_slot_clearance(pts, C, into)
-                feasible = (
-                    curv <= self.cfg.VERTICAL_PARK_MAX_CURV
-                    and clear >= self.cfg.VERTICAL_PARK_MIN_CLEAR
-                    and line_clear >= self.cfg.VERTICAL_PARK_LINE_CLEAR
-                )
-                key = (
-                    (1 if feasible else 0), min(clear, line_clear),
-                    clear, line_clear, slot_clear, -curv,
-                )
-                if best is None or key > best[0]:
-                    best = (
-                        key, pts, length, curv, clear, line_clear,
-                        slot_clear, feasible,
-                        f"贝塞尔d0={d0:.1f} d3={d3:.1f}",
-                    )
-        return best
-
-    def _vp_plan_from_pose(self, msg: SimCarMsg, pos: Vector3,
-                           yaw: float) -> bool:
-        """按当前实际位姿重新规划倒车路径（换倒挡时调用）。"""
-        C = self._vp_C
-        into = self._vp_into
-        if C is None or into is None:
-            return False
-        self._vp_ego_len = max(1.0, msg.main_vehicle.length)
-        self._vp_ego_wid = max(1.0, msg.main_vehicle.width)
-        vehicles = self._vp_neighbors(msg, C)
-        best = self._vp_arc_path(msg, pos, yaw, C, into, vehicles)
-        if best is None:
-            best = self._vp_bezier_path(
-                msg, pos, yaw, C, into, vehicles,
-            )
-        if best is None:
-            logging.info("[垂直车道泊车] 圆弧/贝塞尔路径均规划失败")
-            return False
-        (_key, pts, length, curv, clear, line_clear, slot_clear,
-         feasible, tag) = best
-        self._vp_rev_path = [
-            Vector3(x, y, 0.0) for x, y in pts
-        ]
-        self._vp_rear_path = self._vp_shift_rear_path(pts)
-        self._vp_rear_len = path_arc_lengths(self._vp_rear_path)
-        self._vp_best_dist = float("inf")
-        self._vp_final_yaw = math.atan2(-into.y, -into.x)
-        line_txt = (
-            f"{line_clear:.2f}m" if math.isfinite(line_clear)
-            else "无限远（无黄实线数据）"
-        )
-        logging.info(
-            "[垂直车道泊车] %s: %.1fm 曲率=%.3f/m 邻车余量=%.2fm "
-            "黄线余量=%s 车位侧余量=%.2fm feasible=%s",
-            tag, length, curv, clear, line_txt, slot_clear, feasible,
-        )
-        if not feasible:
-            print(
-                "[垂直车道泊车] 警告：没有同时满足曲率/间隙要求的路径，"
-                "取最安全方案低速倒车"
-            )
-        return True
-
-    def _vp_plan(self, msg: SimCarMsg, pos: Vector3, yaw: float,
-                 checkpoint: Vector3) -> bool:
-        """按“车道 → 90° 倒车圆弧 → 车位轴线直倒”生成泊车路径。
-
-        几何定义：
-            A0     车位中心在车道中心线上的投影；
-            into   从车道指向车位内部的单位向量（车位轴线）；
-            R      倒车圆弧半径；
-            S=A0+D·R 车道上的倒车起始点；
-            路径   S → 90° 圆弧 → E=A0+into·R → C（车位中心）。
-
-        圆弧半径同时受车位深度和车辆转向能力约束：半径过大时圆弧
-        端点会越过车位中心，半径过小则车辆转不过去，因此取中间值
-        并在末端保留一小段沿车位轴线的直倒段。
-        """
-        if self._vp_planned:
-            return True
-
-        D = self._vp_lane_direction(msg, pos, yaw)
-        if self._vp_start_pos is None:
-            self._vp_start_pos = Vector3(pos.x, pos.y, 0.0)
-            self._vp_start_yaw = yaw
-        start = self._vp_start_pos
-        C = Vector3(checkpoint.x, checkpoint.y, 0.0)
-
-        # 优先用静态车道中心线定位泊车起始线，并整体向车位一侧偏移：
-        # 倒车圆弧中车头会向车道左侧摆动，若按自车初始位置生成路径，
-        # 自车偏左时前角很容易压到双黄实线。偏移量受车道宽度限制。
-        geom = self._vp_lane_geometry(C, yaw)
-        if geom is not None:
-            A0_lane, D, lane_width, border_pts = geom
-            vx, vy = C.x - A0_lane.x, C.y - A0_lane.y
-            depth = math.hypot(vx, vy)
-            if depth < 2.8:
-                return False
-            into = Vector3(vx / depth, vy / depth, 0.0)
-            if abs(into.x * D.x + into.y * D.y) > 0.45:
-                side = -D.y * vx + D.x * vy
-                into = Vector3(-D.y, D.x, 0.0)
-                if side < 0.0:
-                    into = Vector3(-into.x, -into.y, 0.0)
-                depth = abs(vx * into.x + vy * into.y)
-                if depth < 2.8:
-                    return False
-                A0_lane = Vector3(
-                    C.x - into.x * depth, C.y - into.y * depth, 0.0
-                )
-            ego_half = 0.5 * max(1.0, msg.main_vehicle.width)
-            offset = min(
-                self.cfg.VERTICAL_PARK_LANE_OFFSET,
-                max(0.0, 0.5 * lane_width - ego_half - 0.15),
-            )
-            A0 = Vector3(
-                A0_lane.x + into.x * offset,
-                A0_lane.y + into.y * offset, 0.0,
-            )
-            depth = max(0.0, depth - offset)
-            if depth < 2.8:
-                return False
-            self._vp_lane_offset = offset
-            self._vp_left_line_pts = border_pts
-        else:
-            along = (C.x - start.x) * D.x + (C.y - start.y) * D.y
-            A0 = Vector3(
-                start.x + D.x * along, start.y + D.y * along, 0.0
-            )
-            vx, vy = C.x - A0.x, C.y - A0.y
-            depth = math.hypot(vx, vy)
-            if depth < 2.8:
-                return False
-            into = Vector3(vx / depth, vy / depth, 0.0)
-            # 车道方向与车位轴线应近似垂直；轨迹切向略偏时做正交化。
-            if abs(into.x * D.x + into.y * D.y) > 0.45:
-                side = -D.y * vx + D.x * vy
-                into = Vector3(-D.y, D.x, 0.0)
-                if side < 0.0:
-                    into = Vector3(-into.x, -into.y, 0.0)
-                depth = abs(vx * into.x + vy * into.y)
-                if depth < 2.8:
-                    return False
-                A0 = Vector3(
-                    C.x - into.x * depth, C.y - into.y * depth, 0.0
-                )
-            self._vp_lane_offset = 0.0
-            self._vp_left_line_pts = []
-
-        # 半径略小于车位深度：给车位中心前留一小段直倒段，同时让
-        # 车头在圆弧中段尽量收向空位，避免扫到相邻车位里的车。
-        R = clamp(
-            depth - 0.8,
-            self.cfg.VERTICAL_PARK_ARC_RADIUS_MIN,
-            self.cfg.VERTICAL_PARK_ARC_RADIUS_MAX,
-        )
-        R = min(R, depth - 0.35)
-        if R < 2.0:
-            return False
-
-        S = Vector3(A0.x + D.x * R, A0.y + D.y * R, 0.0)
-        E = Vector3(A0.x + into.x * R, A0.y + into.y * R, 0.0)
-        O = Vector3(S.x + into.x * R, S.y + into.y * R, 0.0)
-
-        a0 = math.atan2(S.y - O.y, S.x - O.x)
-        a1 = math.atan2(E.y - O.y, E.x - O.x)
-        da = norm_angle(a1 - a0)
-        n = max(12, int(abs(da) / math.radians(3.0)) + 1)
-        path = []
-        for k in range(n + 1):
-            a = a0 + da * k / n
-            path.append(Vector3(
-                O.x + R * math.cos(a), O.y + R * math.sin(a), 0.0,
-            ))
-        # 圆弧终点 → 车位中心：沿车位轴线直倒
-        straight = max(depth - R, 0.0)
-        steps = max(3, int(straight / 0.15) + 1)
-        for k in range(1, steps + 1):
-            f = k / steps
-            dist = R + straight * f
-            path.append(Vector3(
-                A0.x + into.x * dist, A0.y + into.y * dist, 0.0,
-            ))
-        # 车位中心后继续延伸，保证末端前瞻点仍在车位轴线上
-        for k in range(1, 13):
-            path.append(Vector3(
-                C.x + into.x * (0.25 * k),
-                C.y + into.y * (0.25 * k), 0.0,
-            ))
-
-        self._vp_C = C
-        self._vp_D = D
-        self._vp_into = into
-        self._vp_A0 = A0
-        self._vp_S = S
-        self._vp_R = R
-        self._vp_depth = depth
-        self._vp_final_yaw = math.atan2(-into.y, -into.x)
-        self._vp_rev_path = path
-        self._vp_rear_path = self._vp_shift_rear_path(
-            [(p.x, p.y) for p in path]
-        )
-        self._vp_rear_len = path_arc_lengths(self._vp_rear_path)
-        self._vp_best_dist = float("inf")
-        self._vp_phase = "FWD"
-        self._vp_planned = True
-
-        print(
-            "[垂直车道泊车] 路径规划: "
-            f"depth={depth:.2f}m R={R:.2f}m "
-            f"stage=({S.x:.1f},{S.y:.1f}) "
-            f"slot=({C.x:.1f},{C.y:.1f})"
-        )
-        return True
-
+    # [泊车] 碰撞检测 | 任务：返回车身与周围障碍物的最小安全余量
     def _parking_clearance(self, msg: SimCarMsg, pos: Vector3,
                            yaw: float) -> tuple[float, float]:
         """返回自车与周围车辆/行人的 (最小车身边缘余量, 最小中心距)。"""
@@ -5916,579 +5560,6 @@ class SingleCarController:
             min_clear = min(min_clear, gap)
         return min_clear, min_ob
 
-    def _vp_begin_adjust(self, dC: float):
-        """进入揉库调整：沿路径反向短暂前进，重新获得倒车角度。"""
-        self._vp_phase = "ADJ"
-        self._vp_adjust_count += 1
-        self._vp_adjust_fwd_time = 0.0
-        self._vp_adjust_start_dc = dC
-        self._vp_stuck_time = 0.0
-
-    def _vp_reverse_step(
-        self, msg: SimCarMsg, pos: Vector3, yaw: float, speed: float,
-        dC: float, min_clear: float,
-    ) -> VehicleControl:
-        """倒车入库 + 末端沿车位轴线对准 + 揉库。"""
-        vc = VehicleControl()
-        if self._vp_phase != "ADJ":
-            self._vp_max_reverse_speed = max(
-                self._vp_max_reverse_speed, speed
-            )
-        path = self._vp_rev_path
-        i, t, _, cross, path_yaw = closest_segment_projection(path, pos)
-        i = int(clamp(i, 0, len(path) - 2))
-        target_pt = point_along_trajectory(
-            path, i, t, self.cfg.VERTICAL_PARK_STEER_LOOKAHEAD
-        )
-        rev_yaw = norm_angle(yaw + math.pi)
-        theta = math.atan2(target_pt.y - pos.y, target_pt.x - pos.x)
-        err = norm_angle(theta - rev_yaw)
-        steer_pp = clamp(
-            math.degrees(err) / 45.0
-            * self.cfg.VERTICAL_PARK_STEER_GAIN,
-            -1.0, 1.0,
-        )
-
-        # ---------- 揉库：向前驶出，沿路径反向重新对位 ----------
-        if self._vp_phase == "ADJ":
-            T = Vector3(math.cos(path_yaw), math.sin(path_yaw), 0.0)
-            des_yaw = math.atan2(-T.y, -T.x)
-            e = norm_angle(des_yaw - yaw)
-            adj_steer = clamp(
-                -math.degrees(e) / 45.0,
-                -0.35, 0.35,
-            )
-            if min_clear <= 0.05:
-                vc.throttle = 0.0
-                vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-                vc.steering = adj_steer
-                vc.gear = GearMode.DRIVE
-                return vc
-            adj_target = self.cfg.VERTICAL_PARK_ADJUST_SPEED
-            if speed > adj_target + 0.05:
-                vc.throttle = 0.0
-                vc.brake = self.cfg.VERTICAL_PARK_REVERSE_BRAKE_MAX
-            elif speed < adj_target - 0.03:
-                vc.throttle = 0.26
-                vc.brake = 0.0
-            else:
-                vc.throttle = 0.0
-                vc.brake = 0.0
-            if self._accel_f > self.cfg.ACCEL_GUARD:
-                vc.throttle = 0.0
-            elif self._accel_f < -self.cfg.DECEL_GUARD:
-                vc.brake = 0.0
-            vc.steering = adj_steer
-            vc.gear = GearMode.DRIVE
-            self._vp_adjust_fwd_time += self._dt
-            if (self._vp_adjust_fwd_time
-                    >= self.cfg.VERTICAL_PARK_ADJUST_TIME
-                    or dC - self._vp_adjust_start_dc
-                    >= self.cfg.VERTICAL_PARK_ADJUST_DIST):
-                self._vp_phase = "REV"
-                self._vp_rev_target_f = None
-                self._vp_stuck_time = 0.0
-            self._last_target_speed = adj_target
-            self._record_line_margin(msg, pos)
-            self._max_speed = max(self._max_speed, speed)
-            self._max_abs_accel = max(
-                self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-            )
-            return vc
-
-        C = self._vp_C
-        into = self._vp_into
-        final_yaw = self._vp_final_yaw
-        # 车位轴线上的有符号纵向/横向偏差
-        along_into = (pos.x - C.x) * into.x + (pos.y - C.y) * into.y
-        lateral_axis = (
-            (pos.x - C.x) * (-math.sin(final_yaw))
-            + (pos.y - C.y) * math.cos(final_yaw)
-        )
-        heading_err = abs(norm_angle(final_yaw - yaw))
-
-        # ---------- 真实间隙 / 黄实线防护 ----------
-        if min_clear <= self.cfg.VERTICAL_PARK_STOP_CLEAR:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = 0.0
-            vc.gear = GearMode.REVERSE
-            return vc
-        line_clear = self._vp_left_line_clearance(msg, pos, yaw)
-        self._vp_left_clearance = min(self._vp_left_clearance, line_clear)
-        if line_clear < 0.25 * self.cfg.VERTICAL_PARK_LINE_CLEAR:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = 0.0
-            vc.gear = GearMode.REVERSE
-            return vc
-
-        # 到达车位中心或已越过中心：低速保持，由主状态机判定停车。
-        stop_ok = (
-            dC <= self.cfg.VERTICAL_PARK_STOP_GAP
-            and heading_err <= math.radians(
-                self.cfg.VERTICAL_PARK_HEADING_TOL
-            )
-            and abs(lateral_axis) <= 0.25
-        )
-        if stop_ok or along_into > 0.05:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_REVERSE_BRAKE_MAX
-            vc.steering = 0.0
-            vc.gear = GearMode.REVERSE
-            self._last_target_speed = 0.0
-            self._max_speed = max(self._max_speed, abs(speed))
-            self._max_abs_accel = max(
-                self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-            )
-            return vc
-
-        # ---------- 后轴纯追踪：δ = atan(2·L·sin(α) / look) ----------
-        rear_path = self._vp_rear_path
-        rear_len = self._vp_rear_len
-        off = self.cfg.VERTICAL_PARK_REAR_AXLE_OFFSET
-        rear = (
-            pos.x - math.cos(yaw) * off,
-            pos.y - math.sin(yaw) * off,
-        )
-        total = 0.0
-        s = 0.0
-        if (len(rear_path) >= 2 and len(rear_len) == len(rear_path)):
-            s, _ = closest_s_on_path(
-                rear_path, rear_len, Vector3(rear[0], rear[1], 0.0),
-            )
-            total = rear_len[-1]
-            look = min(2.0, max(1.0, 0.9 + 0.8 * abs(speed)))
-            if s + look >= total:
-                tx, ty = rear_path[-1]
-            else:
-                tx, ty = point_at_s(rear_path, rear_len, s + look)
-            travel_yaw = yaw + math.pi
-            theta = math.atan2(ty - rear[1], tx - rear[0])
-            alpha = norm_angle(theta - travel_yaw)
-            delta = math.atan2(
-                2.0 * self.cfg.VERTICAL_PARK_WHEELBASE
-                * math.sin(alpha),
-                max(look, 0.5),
-            )
-            steer = clamp(math.degrees(delta) / 45.0, -1.0, 1.0)
-        else:
-            # 没有后轴轨迹时退回中心路径纯追踪
-            steer = steer_pp
-
-        # 末端 3m 内逐步切到“沿车位轴线摆正”，减小最终航向误差。
-        if dC <= self.cfg.VERTICAL_PARK_ALIGN_DIST:
-            steer_axis = clamp(
-                math.degrees(norm_angle(final_yaw - yaw)) / 45.0
-                * self.cfg.VERTICAL_PARK_ALIGN_HEADING_GAIN
-                + self.cfg.VERTICAL_PARK_ALIGN_CROSS_GAIN * lateral_axis,
-                -1.0, 1.0,
-            )
-            w = clamp(
-                1.0 - dC / max(
-                    self.cfg.VERTICAL_PARK_ALIGN_DIST, 1e-3,
-                ),
-                0.0, 1.0,
-            )
-            steer = clamp(
-                (1.0 - w) * steer + w * steer_axis, -1.0, 1.0,
-            )
-        if (dC <= self.cfg.VERTICAL_PARK_HOLD_GAP
-                and heading_err <= math.radians(
-                    self.cfg.VERTICAL_PARK_HEADING_TOL * 1.5
-                )
-                and abs(lateral_axis) <= 0.35):
-            steer = 0.0
-
-        # ---------- 卡滞/偏离路径/末端未摆正检测 ----------
-        stuck = abs(speed) < 0.03 and dC > 0.05
-        at_target = dC <= self.cfg.VERTICAL_PARK_STOP_GAP + 0.5
-        need_align = (
-            at_target
-            and (
-                heading_err
-                > math.radians(self.cfg.VERTICAL_PARK_HEADING_TOL * 1.5)
-                or abs(lateral_axis) > 0.35
-            )
-        )
-        if stuck or need_align:
-            self._vp_stuck_time += self._dt
-        else:
-            self._vp_stuck_time = 0.0
-
-        need_adjust = (
-            min_clear <= self.cfg.VERTICAL_PARK_REVERSE_CLEAR_STOP
-            or self._vp_stuck_time >= 1.20
-        )
-        if need_adjust:
-            if (self._vp_adjust_count
-                    < self.cfg.VERTICAL_PARK_ADJUST_MAX):
-                self._vp_begin_adjust(dC)
-                vc.throttle = 0.0
-                vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-                vc.steering = steer
-                vc.gear = GearMode.REVERSE
-                return vc
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = steer
-            vc.gear = GearMode.REVERSE
-            return vc
-
-        # ---------- 倒车速度：随剩余距离收敛，窄余量降速 ----------
-        remaining = max(0.0, total - s) if total > 1e-6 else dC
-        raw_target = clamp(
-            0.6 * remaining, 0.22,
-            self.cfg.VERTICAL_PARK_REVERSE_SPEED,
-        )
-        if dC <= 1.2:
-            raw_target = min(raw_target, max(0.22, dC * 0.5))
-        if dC <= self.cfg.VERTICAL_PARK_REVERSE_CREEP_DIST:
-            raw_target = min(
-                raw_target,
-                self.cfg.VERTICAL_PARK_REVERSE_CREEP_SPEED,
-            )
-        if min_clear <= self.cfg.VERTICAL_PARK_REVERSE_CLEAR_SLOW:
-            raw_target = min(
-                raw_target,
-                self.cfg.VERTICAL_PARK_REVERSE_CLEAR_SPEED,
-            )
-        if line_clear <= self.cfg.VERTICAL_PARK_LEFT_LINE_SLOW:
-            raw_target = min(raw_target, 0.12)
-        # 规则明确要求倒车速度 < 10km/h，这里再做一次硬限幅。
-        raw_target = min(
-            raw_target, self.cfg.VERTICAL_PARK_REVERSE_MAX_KMH / 3.6
-        )
-        spd = abs(speed)
-        if self._vp_rev_target_f is None:
-            self._vp_rev_target_f = min(
-                spd + self.cfg.VERTICAL_PARK_REVERSE_TARGET_UP * self._dt,
-                raw_target,
-            )
-        else:
-            self._vp_rev_target_f = clamp(
-                raw_target,
-                self._vp_rev_target_f
-                - self.cfg.VERTICAL_PARK_REVERSE_TARGET_DOWN * self._dt,
-                self._vp_rev_target_f
-                + self.cfg.VERTICAL_PARK_REVERSE_TARGET_UP * self._dt,
-            )
-        target = self._vp_rev_target_f
-
-        # 到达车位中心或已越过中心：低速保持，由主状态机判定停车。
-        stop_ok = (
-            dC <= self.cfg.VERTICAL_PARK_STOP_GAP
-            and heading_err <= math.radians(
-                self.cfg.VERTICAL_PARK_HEADING_TOL
-            )
-            and abs(lateral_axis) <= 0.25
-        )
-        if stop_ok or along_into > 0.05:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_REVERSE_BRAKE_MAX
-            vc.steering = steer
-            vc.gear = GearMode.REVERSE
-            self._last_target_speed = 0.0
-            self._max_speed = max(self._max_speed, abs(speed))
-            self._max_abs_accel = max(
-                self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-            )
-            return vc
-
-        e = spd - target
-        if e > 0.03:
-            vc.throttle = 0.0
-            vc.brake = clamp(
-                0.10 + 0.30 * e,
-                0.0,
-                self.cfg.VERTICAL_PARK_REVERSE_BRAKE_MAX,
-            )
-        elif e < -0.03:
-            vc.throttle = clamp(
-                0.12 + 0.20 * (-e), 0.0,
-                self.cfg.VERTICAL_PARK_REVERSE_THROTTLE_MAX,
-            )
-            vc.brake = 0.0
-        else:
-            vc.throttle = 0.0
-            vc.brake = 0.0
-        # 倒车加速也遵守 |a|<5 的保护：实测加速度过大时收油/松刹。
-        if self._accel_f > self.cfg.ACCEL_GUARD:
-            vc.throttle = 0.0
-        elif self._accel_f < -self.cfg.DECEL_GUARD:
-            vc.brake = 0.0
-        vc.steering = steer
-        vc.gear = GearMode.REVERSE
-        self._last_target_speed = target
-        self._record_line_margin(msg, pos)
-        self._max_speed = max(self._max_speed, abs(speed))
-        self._max_abs_accel = max(
-            self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-        )
-        return vc
-
-    def _vp_approach_step(
-        self, msg: SimCarMsg, pos: Vector3, yaw: float,
-        D: Vector3, A0: Vector3, S: Vector3,
-    ) -> VehicleControl:
-        """沿车道前进到倒车起始点 S，并按距离平滑停车换倒挡。"""
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-        speed = msg.main_vehicle.speed
-        remain = (S.x - pos.x) * D.x + (S.y - pos.y) * D.y
-        self._last_target_speed = 0.0
-
-        # 已经越过起始点：先停稳再换倒挡，禁止高速直接倒车
-        if remain < -0.8:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = 0.0
-            if speed <= 0.10:
-                self._vp_plan_from_pose(msg, pos, yaw)
-                self._vp_phase = "REV"
-                self._vp_rev_target_f = None
-                self._vp_stuck_time = 0.0
-            return vc
-
-        if remain <= 1.2:
-            ctrl_msg = copy.copy(msg)
-            ctrl_msg.trajectory = [
-                Vector3(pos.x - D.x * 3.0, pos.y - D.y * 3.0, 0.0),
-                S,
-            ]
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = steering_control(
-                pos, yaw, speed, ctrl_msg.trajectory, self.cfg,
-            )
-            self._max_speed = max(self._max_speed, speed)
-            self._max_abs_accel = max(
-                self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-            )
-            if speed <= 0.10:
-                self._vp_plan_from_pose(msg, pos, yaw)
-                self._vp_phase = "REV"
-                self._vp_rev_target_f = None
-                self._vp_stuck_time = 0.0
-            return vc
-
-        # 车道中心线（A0 所在直线）上的一段虚拟轨迹，供纯追踪循迹
-        along = (
-            (pos.x - A0.x) * D.x + (pos.y - A0.y) * D.y
-        )
-        start_along = min(along - 8.0, -5.0)
-        start = Vector3(
-            A0.x + D.x * start_along,
-            A0.y + D.y * start_along, 0.0,
-        )
-        end = Vector3(
-            S.x + D.x * 2.0, S.y + D.y * 2.0, 0.0,
-        )
-        lane_len = (
-            (end.x - start.x) * D.x + (end.y - start.y) * D.y
-        )
-        if lane_len <= 1.0:
-            start = Vector3(
-                pos.x - D.x * 8.0, pos.y - D.y * 8.0, 0.0,
-            )
-        ctrl_msg = copy.copy(msg)
-        ctrl_msg.trajectory = [start, end]
-
-        target = clamp(
-            0.8 * remain,
-            self.cfg.VERTICAL_PARK_APPROACH_MIN_SPEED,
-            self.cfg.VERTICAL_PARK_APPROACH_SPEED,
-        )
-        # 起步阶段给足油门下限，避免自适应油门从 0.08 起步导致
-        # 实际加速度长期偏低；实测超限时仍由 ACCEL_GUARD 收油。
-        if speed < 0.6:
-            self._throttle_cap = max(
-                self._throttle_cap,
-                self.cfg.VERTICAL_PARK_START_THROTTLE,
-            )
-        vc = self._control_speed_regulated(
-            ctrl_msg, target, u_turn=False,
-            line_warn=self.cfg.VERTICAL_PARK_LINE_WARN_DIST,
-            line_critical=self.cfg.VERTICAL_PARK_LINE_CRITICAL_DIST,
-            line_bias_gain=0.20,
-            decel_limit=self.cfg.VERTICAL_PARK_DECEL,
-            accel_limit=self.cfg.VERTICAL_PARK_ACCEL,
-        )
-        # 前进阶段也保护双实线：车角过近时向车位一侧（右）打一点
-        # 方向，避免自车起步偏左时车头扫到中线。
-        line_clear = self._vp_left_line_clearance(msg, pos, yaw)
-        self._vp_left_clearance = min(self._vp_left_clearance, line_clear)
-        warn = self.cfg.VERTICAL_PARK_LEFT_LINE_WARN
-        if line_clear < warn:
-            severity = clamp((warn - line_clear) / max(warn, 1e-3), 0.0, 1.0)
-            vc.steering = clamp(vc.steering + 0.35 * severity, -1.0, 1.0)
-            vc.throttle = min(vc.throttle, 0.10)
-        vc.gear = GearMode.DRIVE
-        self._last_target_speed = target
-        over = max(
-            0.0, speed * 3.6 - self._scoring_limit_kmh
-        )
-        self._max_over_limit_kmh = max(
-            self._max_over_limit_kmh, over
-        )
-        return vc
-
-    # 已停用：垂直车道泊车改走末尾的 _control_park_vertical（controller6
-    # 流程）。保留此方法仅供对照，不再被 _dispatch/_control_park 调用。
-    def _control_vertical_park(self, msg: SimCarMsg) -> VehicleControl:
-        """垂直车道泊车（赛题 2.21，旧实现，已停用）。
-
-        赛题示意：直车道旁三连垂直车位，左右车位各停一辆车，中间为
-        空位。自车从左侧沿车道驶来，从空位前方倒车入库，车头朝外，
-        停稳后速度、加速度均为 0 并保持 5s。
-
-        控制流程：
-            FWD     沿车道前进到空位前方的倒车起始点并停稳；
-            REV     沿 90° 圆弧 + 车位轴线倒车入库；
-            ADJ     车位太窄/贴到邻车时短暂前进揉库，重新对准；
-            HOLD    车身进入车位且停稳后挂 PARKING 保持 5s。
-
-        判定“已泊入”以车位框线为主：只要四角落在车位内、接近车位
-        中心且速度足够低就进入 HOLD，避免为了追求极小航向误差而反复
-        揉库直到 200s 超时。
-        """
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-        self._update_longitudinal_state(msg)
-        self._vp_max_pos_accel = max(self._vp_max_pos_accel, self._accel_f)
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = msg.main_vehicle.speed
-        now = msg.scene_status.used_time
-
-        ep = self._target_point(msg)
-        if ep is None:
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = 0.0
-            return vc
-
-        # 优先选择离场景终点最近且未被占用的垂直车位；否则退回终点
-        slot = self._find_parking_slot(msg, ep)
-        checkpoint = (
-            Vector3(slot.pos_x, slot.pos_y, 0.0)
-            if slot is not None else Vector3(ep.x, ep.y, 0.0)
-        )
-        self._vp_slot = slot
-        if not self._vp_plan(msg, pos, yaw, checkpoint):
-            # 几何数据不足，无法规划倒车入库：温和制动，避免 |a|>5
-            self._record_line_margin(msg, pos)
-            self._last_target_speed = 0.0
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_BRAKE
-            vc.steering = 0.0
-            return vc
-
-        C = self._vp_C
-        D = self._vp_D
-        A0 = self._vp_A0
-        S = self._vp_S
-        final_yaw = self._vp_final_yaw
-        dC = distance_2d(pos, C)
-        self._last_end_distance = dC
-        self._min_end_distance = min(self._min_end_distance, dC)
-
-        # 停车姿态：车头朝外（与两侧停放车辆一致）
-        heading_err = abs(norm_angle(final_yaw - yaw))
-        lateral_err = (
-            (pos.x - C.x) * math.sin(final_yaw)
-            - (pos.y - C.y) * math.cos(final_yaw)
-        )
-        self._vp_heading_error = heading_err
-        self._vp_lateral_error = abs(lateral_err)
-
-        min_clear, min_ob = self._parking_clearance(msg, pos, yaw)
-        self._vp_min_clearance = min(self._vp_min_clearance, min_clear)
-        self._vp_min_obstacle_distance = min(
-            self._vp_min_obstacle_distance, min_ob
-        )
-        self._vp_left_clearance = min(
-            self._vp_left_clearance,
-            self._vp_left_line_clearance(msg, pos, yaw),
-        )
-        self._log_vertical_park(msg, pos, yaw, dC, min_clear, slot)
-
-        inside = True
-        if slot is not None:
-            inside = self._parking_footprint_inside(
-                msg, pos, yaw, slot, final_yaw,
-                self.cfg.VERTICAL_PARK_SLOT_MARGIN,
-            )
-        lateral_limit = self._vp_lateral_limit(msg, slot)
-        self._vp_lateral_tol = lateral_limit
-        heading_limit = math.radians(
-            self.cfg.VERTICAL_PARK_HEADING_TOL
-        )
-        aligned = (
-            heading_err <= heading_limit
-            and abs(lateral_err) <= lateral_limit
-            and inside
-        )
-
-        # ---------- 泊入判定 + 保持 5s ----------
-        # 主判据：车身在车位框线内、接近车位中心、速度足够低。
-        # 若位姿参考点不在车身中心导致 inside 偏严，则用“到中心
-        # 距离 + 航向/横向余量”的放宽条件兜底，保证能完成 5s 保持。
-        near_center = dC <= self.cfg.VERTICAL_PARK_HOLD_GAP
-        fallback_ok = (
-            dC <= self.cfg.VERTICAL_PARK_STOP_GAP
-            and heading_err <= heading_limit * 1.5
-            and abs(lateral_err) <= max(lateral_limit * 1.5, 0.35)
-        )
-        parked_ok = (
-            near_center
-            and speed <= self.cfg.VERTICAL_PARK_HOLD_SPEED
-            and (inside or fallback_ok)
-        )
-        # 一旦判定已泊入就锁存 HOLD，直到 5s 保持结束；避免因毫米级
-        # 漂移反复退出/进入 HOLD 导致计时被清零。
-        if parked_ok or self._vp_hold_start is not None:
-            if self._vp_hold_start is None:
-                self._vp_hold_start = now
-                self._vp_stop_distance = dC
-                self._vp_phase = "HOLD"
-                print(
-                    "[垂直车道泊车] 已驶入车位，开始保持: "
-                    f"d={dC:.2f}m hdg={math.degrees(heading_err):.1f}deg "
-                    f"lat={abs(lateral_err):.2f}m inside={inside} "
-                    f"aligned={aligned} hold_start={now:.1f}s"
-                )
-            self._vp_hold_time = now - self._vp_hold_start
-            self._vp_stopped = True
-            self._record_line_margin(msg, pos)
-            self._last_target_speed = 0.0
-            self._max_speed = max(self._max_speed, speed)
-            self._max_abs_accel = max(
-                self._max_abs_accel, abs(self._a_raw), abs(self._accel_f)
-            )
-            vc.throttle = 0.0
-            vc.brake = self.cfg.VERTICAL_PARK_HOLD_BRAKE
-            vc.steering = 0.0
-            vc.gear = GearMode.PARKING
-            return vc
-
-        if self._vp_hold_start is not None:
-            self._vp_hold_start = None
-            self._vp_hold_time = 0.0
-            self._vp_stopped = False
-            if self._vp_phase == "HOLD":
-                self._vp_phase = "REV"
-                self._vp_rev_target_f = None
-
-        if self._vp_phase == "FWD":
-            return self._vp_approach_step(
-                msg, pos, yaw, D, A0, S,
-            )
-
-        return self._vp_reverse_step(
-            msg, pos, yaw, speed, dC, min_clear,
-        )
-
     # ---------- 平行车道泊车专项控制（赛题 2.22） ----------
     # 赛题示意：直车道一侧是三连平行车位，左右车位各停一辆绿车，中间
     # 为空位。自车从车道一端驶来，先沿车道驶过空位、停在空位前方的
@@ -6503,6 +5574,7 @@ class SingleCarController:
     #   3) 倒车起点按“空位前方一个车位长度”确定，倒车过程中车尾先
     #      越过前车车尾，再摆入空位，避免扫到前车。
     #   4) 停稳后挂 PARKING 档保持 5s，满足“速度、加速度均为 0”。
+    # [场景] 平行车道泊车 | 任务：返回当前平行泊车子流程名，用于日志
     def _pp_name(self) -> str:
         """日志/报告使用的场景名（平行泊车复用同一套控制）。"""
         return (
@@ -6510,6 +5582,7 @@ class SingleCarController:
             else "平行车道泊车"
         )
 
+    # [场景] 平行车道泊车 | 任务：复位车位选择、规划路径与揉库状态
     def _reset_pp_state(self):
         """重置平行泊车状态（场景重开时调用）。"""
         self._pp_hold_start: float | None = None
@@ -6557,6 +5630,7 @@ class SingleCarController:
         self._pp_slope_brk = 0.0
         self._pp_slope_steer = 0.0
 
+    # [场景] 平行车道泊车 | 任务：计算车位沿长轴/短轴的范围
     def _pp_slot_extents(self, slot, U: Vector3,
                          V: Vector3) -> tuple[float, float]:
         """把车位矩形投影到 (沿车道 U, 横向 V) 坐标系，返回半长/半宽。
@@ -6585,6 +5659,7 @@ class SingleCarController:
             hu, hv = 0.5 * max(sl, sw), 0.5 * min(sl, sw)
         return hu, hv
 
+    # [场景] 平行车道泊车 | 任务：选择距离最近且可用的平行车位
     def _pp_pick_slot(self, msg: SimCarMsg, ep: Vector3 | None):
         """选择离场景终点最近、且未被占用的平行车位。"""
         slots = [
@@ -6623,6 +5698,7 @@ class SingleCarController:
                 best, best_d = slot, d
         return best if best is not None else fallback
 
+    # [场景] 平行车道泊车 | 任务：建立车道坐标系（切向/法向/车道中心）
     def _pp_lane_frame(self, msg: SimCarMsg, pos: Vector3, yaw: float,
                        C: Vector3):
         """确定自车行驶线：推荐轨迹 → 自车/车位同时最近的静态车道。
@@ -6689,6 +5765,7 @@ class SingleCarController:
         )
         return A0, D0, 0.0
 
+    # [场景] 平行车道泊车 | 任务：生成倒车入库候选路径点列
     def _pp_build_path(self, start: Vector3, Ct: Vector3, U: Vector3,
                        V: Vector3, R: float, theta: float,
                        straight0: float, fs: float):
@@ -6755,6 +5832,7 @@ class SingleCarController:
             ))
         return path, body_end
 
+    # [场景] 平行车道泊车 | 任务：计算带符号的矩形间距，用于路径碰撞校核
     def _pp_signed_rect_gap(self, msg: SimCarMsg, pos: Vector3,
                             yaw: float, ob) -> float:
         """自车与障碍物有向矩形的带符号余量：正值=间隙，负值=重叠深度。"""
@@ -6764,6 +5842,7 @@ class SingleCarController:
         ob_w = getattr(ob, "width", 0.0) or 1.8
         ob_yaw = -math.radians(getattr(ob, "ori_z", 0.0) or 0.0)
 
+        # [平行车道泊车] 碰撞检测 | 任务：计算点到车身矩形的有符号间距，负值表示侵入
         def point_signed(px, py, cx, cy, cyaw, half_l, half_w):
             dx, dy = px - cx, py - cy
             c, s = math.cos(cyaw), math.sin(cyaw)
@@ -6800,6 +5879,7 @@ class SingleCarController:
                 ))
         return best
 
+    # [场景] 平行车道泊车 | 任务：评估候选路径与邻车/车位线的最小余量
     def _pp_path_clearance(self, msg: SimCarMsg,
                            path: list[Vector3]) -> float:
         """路径上车身与已停车辆的最小带符号矩形余量 m。"""
@@ -6826,6 +5906,7 @@ class SingleCarController:
                 )
         return best
 
+    # [场景] 平行车道泊车 | 任务：判断车身是否完全进入车位框线
     def _pp_inside(self, msg: SimCarMsg, pos: Vector3, yaw: float,
                    C: Vector3, U: Vector3, V: Vector3,
                    hu: float, hv: float, margin: float) -> bool:
@@ -6845,6 +5926,7 @@ class SingleCarController:
                     return False
         return True
 
+    # [场景] 平行车道泊车 | 任务：计算倒车走廊内最小障碍物余量
     def _pp_corridor_min_clearance(self, msg: SimCarMsg, pos: Vector3,
                                    yaw: float, path: list[Vector3],
                                    i: int, t: float,
@@ -6882,6 +5964,7 @@ class SingleCarController:
             d += 0.5
         return best
 
+    # [场景] 平行车道泊车 | 任务：逐条试算候选路径，保留最安全方案
     def _pp_try_path(self, msg: SimCarMsg, start: Vector3, Ct: Vector3,
                      U: Vector3, V: Vector3, R: float, fs: float,
                      dlon: float):
@@ -6935,6 +6018,7 @@ class SingleCarController:
         return (key, path, body_end, R, theta, straight0, fs_use,
                 clear, line_clear)
 
+    # [场景] 平行车道泊车 | 任务：完成车位选择→路径生成→安全校核的整体规划
     def _pp_plan(self, msg: SimCarMsg, pos: Vector3, yaw: float) -> bool:
         """第一次规划：选空位、定车道线与倒车起点，生成名义 S 弯路径。"""
         if self._pp_planned:
@@ -7085,6 +6169,7 @@ class SingleCarController:
             )
         return True
 
+    # [场景] 平行车道泊车 | 任务：卡滞或偏差过大时从当前位姿重规划
     def _pp_replan_from_pose(self, msg: SimCarMsg, pos: Vector3,
                              yaw: float) -> bool:
         """换倒挡时按实际位姿重新生成路径，消除停车误差。"""
@@ -7163,6 +6248,7 @@ class SingleCarController:
         )
         return True
 
+    # [场景] 平行车道泊车 | 任务：周期输出泊车阶段、余量与误差日志
     def _pp_log(self, msg: SimCarMsg, pos: Vector3, yaw: float,
                 dC: float, aligned: bool, inside: bool) -> None:
         """每秒写一次泊车过程日志，便于回放和调参。"""
@@ -7196,6 +6282,7 @@ class SingleCarController:
             self._pp_adjust_count, inside, aligned,
         )
 
+    # [场景] 平行车道泊车 | 任务：进入揉库调整阶段
     def _pp_begin_adjust(self, pos: Vector3, now: float):
         """进入揉库：先停稳，再沿车道向前拉出一小段。"""
         self._pp_adjust_count += 1
@@ -7211,6 +6298,7 @@ class SingleCarController:
             self._pp_adjust_count, self._pp_stop_distance, now,
         )
 
+    # [场景] 平行车道泊车 | 任务：揉库前进前先停稳
     def _pp_adjust_stop_step(self, msg: SimCarMsg) -> VehicleControl:
         """揉库前后先刹停，避免直接切换前进/倒车造成加速度尖峰。"""
         vc = VehicleControl()
@@ -7251,6 +6339,7 @@ class SingleCarController:
         )
         return vc
 
+    # [场景] 平行车道泊车 | 任务：低速前进/后退微调车位内姿态
     def _pp_adjust_step(self, msg: SimCarMsg, D: Vector3) -> VehicleControl:
         """揉库前进：沿车道方向拉出一小段，重新获得倒车角度。"""
         vc = VehicleControl()
@@ -7321,6 +6410,7 @@ class SingleCarController:
         self._last_target_speed = self.cfg.PARALLEL_PARK_ADJUST_SPEED
         return vc
 
+    # [场景] 平行车道泊车 | 任务：沿车道驶到空位前方准备点并停稳
     def _pp_approach_step(self, msg: SimCarMsg, pos: Vector3,
                           D: Vector3, A0: Vector3,
                           S: Vector3) -> VehicleControl:
@@ -7453,6 +6543,7 @@ class SingleCarController:
         self._max_over_limit_kmh = max(self._max_over_limit_kmh, over)
         return vc
 
+    # [场景] 平行车道泊车 | 任务：后轴纯追踪 S 形倒车入库，末端降速蠕行
     def _pp_reverse_step(self, msg: SimCarMsg, pos: Vector3,
                          yaw: float, speed: float, dC: float,
                          corridor_clear: float) -> VehicleControl:
@@ -7686,6 +6777,7 @@ class SingleCarController:
         )
         return vc
 
+    # [场景] 平行车道泊车 | 任务：接近准备点→倒车入库→保持 5s 的完整状态机
     def _control_parallel_park(self, msg: SimCarMsg) -> VehicleControl:
         """平行车道泊车（赛题 2.22）。
 
@@ -7926,6 +7018,7 @@ class SingleCarController:
         )
 
     # ---------- 丁字路口通行专项控制 ----------
+    # [场景] 丁字路口通行 | 任务：检测路口冲突区内的横向/对向来车
     def _tj_conflict_vehicle(self, msg: SimCarMsg, pos: Vector3,
                              yaw: float, junction: Vector3,
                              require_moving: bool = False,
@@ -7982,81 +7075,7 @@ class SingleCarController:
             conflict = True
         return conflict, min_other
 
-    def _left_turn_conflict(self, msg: SimCarMsg, pos: Vector3,
-                            yaw: float, junction: Vector3):
-        """无保护左转冲突判断，返回 (是否有冲突, 最近他车/行人距离)。
-
-        未进入路口时，只让行 **3s 内会到达路口** 的对向/横向来车和
-        车头前方 8m 内的行人；已进入路口（committed）后，只对距自车
-        12m 内的运动车辆、6m 内的行人让行。这样可以避免在路口前
-        为了 30m 外的车流或路边行人无限等待，导致始终不左转。
-        """
-        vehicle_types = {
-            ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
-            ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
-            ObstacleType.RIDER, ObstacleType.BICYCLE,
-        }
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        committed = self._left_committed
-        conflict = False
-        min_other = float("inf")
-        for ob in msg.obstacles:
-            is_pedestrian = ob.type == ObstacleType.PEDESTRIAN
-            if not is_pedestrian and ob.type not in vehicle_types:
-                continue
-            dx = ob.pos_x - pos.x
-            dy = ob.pos_y - pos.y
-            d_ego = math.hypot(dx, dy)
-            min_other = min(min_other, d_ego)
-            d_junction = math.hypot(
-                ob.pos_x - junction.x, ob.pos_y - junction.y
-            )
-            if is_pedestrian:
-                if committed:
-                    if d_ego <= self.cfg.UNPROTECTED_LEFT_COMMIT_PED:
-                        conflict = True
-                    continue
-                if d_junction > self.cfg.UNPROTECTED_LEFT_PEDESTRIAN_RADIUS:
-                    continue
-                forward = dx * cos_y + dy * sin_y
-                lateral = abs(-dx * sin_y + dy * cos_y)
-                # 只让行车头前方、可能进入行驶路径的行人；
-                # 路边平行行走或身后的行人不阻塞左转。
-                if (d_ego > self.cfg.UNPROTECTED_LEFT_PED_NEAR
-                        or forward < -1.0 or lateral > 3.0):
-                    continue
-                conflict = True
-                continue
-
-            ob_speed = front_speed_scalar(ob)
-            if ob_speed < 0.5:
-                # 停在停止线后的车辆由信号灯/跟车逻辑处理
-                continue
-            if committed:
-                if d_ego <= self.cfg.UNPROTECTED_LEFT_COMMIT_DIST:
-                    ob_yaw = -math.radians(getattr(ob, "ori_z", 0.0))
-                    if abs(norm_angle(ob_yaw - yaw)) >= math.radians(45.0):
-                        conflict = True
-                continue
-            if d_junction > self.cfg.UNPROTECTED_LEFT_CONFLICT_RADIUS:
-                continue
-            # 只考虑正在接近路口的车，已经在驶离的不阻塞
-            to_jx = junction.x - ob.pos_x
-            to_jy = junction.y - ob.pos_y
-            approach = (
-                ob.vel_x * to_jx + ob.vel_y * to_jy
-            ) / max(d_junction, 1e-3)
-            if approach < -0.5 and d_junction > 8.0:
-                continue
-            # 3s 内到不了路口的对向车不阻塞，允许先进入路口
-            if d_junction / max(ob_speed, 0.5) > self.cfg.UNPROTECTED_LEFT_YIELD_TIME:
-                continue
-            ob_yaw = -math.radians(getattr(ob, "ori_z", 0.0))
-            if abs(norm_angle(ob_yaw - yaw)) < math.radians(45.0):
-                continue  # 同向按跟车处理
-            conflict = True
-        return conflict, min_other
-
+    # [场景] 丁字路口通行 | 任务：计算自车前方路径上的障碍物余量
     def _path_ahead_gap(self, traj: list[Vector3], ego_i: int,
                         ego_t: float, point: Vector3):
         """障碍物投影到自车轨迹后的 (是否在前方, 前方弧长, 横向偏移)。"""
@@ -8066,6 +7085,7 @@ class SingleCarController:
         if i < ego_i or (i == ego_i and t < ego_t):
             return False, 0.0, abs(cross)
 
+        # [有行人右转] 路径工具 | 任务：返回推荐轨迹第 k 段的长度
         def seg_len(k: int) -> float:
             k = int(clamp(k, 0, len(traj) - 2))
             return math.hypot(
@@ -8081,6 +7101,7 @@ class SingleCarController:
             ahead += t * seg_len(i)
         return True, max(0.0, ahead), abs(cross)
 
+    # [场景] 有行人右转 | 任务：按距停止线距离选择右转信号灯相位
     def _right_signal_state(self, light, d_line: float):
         """返回 ``(当前信号状态, 是否需要停车)``。
 
@@ -8098,6 +7119,7 @@ class SingleCarController:
             signal_red = True
         return state, signal_red
 
+    # [场景] 有行人右转 | 任务：判断行人是否位于可行驶区域/斑马线
     def _ped_on_drivable_area(self, x: float, y: float) -> bool:
         """判断行人是否在可行驶车道范围内。
 
@@ -8117,6 +7139,7 @@ class SingleCarController:
         half_w = 0.5 * (self._lane_widths.get(best_lane, 0.0) or 0.0)
         return best_d <= half_w + 0.3
 
+    # [场景] 有行人右转 | 任务：预测行人运动并判断是否必须让行
     def _right_ped_situation(self, msg: SimCarMsg, pos: Vector3,
                              yaw: float, junction: Vector3 | None,
                              max_arc: float | None = None):
@@ -8208,45 +7231,7 @@ class SingleCarController:
                     break
         return ped_ahead, emergency, near_junction
 
-    def _log_left_turn(self, msg: SimCarMsg, pos: Vector3, light,
-                       d_line: float, signal_red: bool, conflict: bool):
-        """每秒把无保护左转的关键决策写入日志，便于定位“不左转”。"""
-        t = getattr(msg.scene_status, "used_time", 0.0)
-        if t - self._left_log_t < 1.0:
-            return
-        self._left_log_t = t
-        if light is not None:
-            light_text = (
-                f"id={getattr(light, 'id', '?')} "
-                f"road={getattr(light, 'road_id', '?')} "
-                f"S={light.straight_state.name} "
-                f"L={light.left_state.name} "
-                f"R={light.right_state.name}"
-            )
-        else:
-            light_text = "none"
-        near = sorted(
-            (
-                (math.hypot(ob.pos_x - pos.x, ob.pos_y - pos.y), ob)
-                for ob in msg.obstacles
-            ),
-            key=lambda item: item[0],
-        )[:3]
-        obs_text = "; ".join(
-            f"{ob.id}/{ob.type.name} d={d:.1f} "
-            f"v={front_speed_scalar(ob):.1f}"
-            for d, ob in near
-        )
-        logging.info(
-            "[左转调试] t=%.1f x=%.1f y=%.1f yaw=%.0f v=%.1f "
-            "ego_road=%s light=%s d_line=%.1f red=%s conflict=%s "
-            "committed=%s end_d=%.1f near=[%s]",
-            t, pos.x, pos.y, math.degrees(ego_yaw_rad(msg)),
-            msg.main_vehicle.speed, self._road_id_near(pos),
-            light_text, d_line, signal_red, conflict,
-            self._left_committed, self._last_end_distance, obs_text,
-        )
-
+    # [场景] 有行人右转 | 任务：周期输出信号灯、行人距离与停车原因
     def _log_right_turn(self, msg: SimCarMsg, pos: Vector3, light,
                         d_line: float, signal_state, signal_red: bool,
                         ped_ahead: float):
@@ -8279,6 +7264,7 @@ class SingleCarController:
             self._last_end_distance, self._right_stop_reason or "-",
         )
 
+    # [场景] 有行人右转 | 任务：右转+红灯停车+行人避让+终点停车
     def _control_ped_right_turn(self, msg: SimCarMsg) -> VehicleControl:
         """有行人右转：路口右转、遵守信号并礼让过街行人。
 
@@ -8510,21 +7496,14 @@ class SingleCarController:
 
         # ---- 弯道限速 ----
         traj = msg.trajectory
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.CROSSROADS_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.CROSSROADS_CURVE_LOOKAHEAD,
-                max(speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.CROSSROADS_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.CROSSROADS_SPEED
+        horizon = max(
+            self.cfg.CROSSROADS_CURVE_LOOKAHEAD,
+            max(speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.CROSSROADS_SPEED,
+            self.cfg.CROSSROADS_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         # ---- 路口/出口斑马线限速，给突发行人留制动余量 ----
         v_crosswalk = self.cfg.CROSSROADS_SPEED
@@ -8593,6 +7572,7 @@ class SingleCarController:
         self._max_over_limit_kmh = max(self._max_over_limit_kmh, over)
         return vc
 
+    # [场景] 丁字路口通行 | 任务：无信号让行，冲突时锁存制动，清空后通过
     def _control_t_junction(self, msg: SimCarMsg) -> VehicleControl:
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
@@ -8669,21 +7649,14 @@ class SingleCarController:
 
         # 弯道限速
         traj = msg.trajectory
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.T_JUNCTION_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.T_JUNCTION_CURVE_LOOKAHEAD,
-                max(speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.T_JUNCTION_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.T_JUNCTION_SPEED
+        horizon = max(
+            self.cfg.T_JUNCTION_CURVE_LOOKAHEAD,
+            max(speed, 1.0) * 2.0,
+        )
+        v_curve, cross = curvature_speed_limit(
+            traj, pos, self.cfg.T_JUNCTION_SPEED,
+            self.cfg.T_JUNCTION_LAT_ACCEL, horizon)
+        self._last_cross_track = cross
 
         target = min(
             self.cfg.T_JUNCTION_SPEED,
@@ -8707,6 +7680,7 @@ class SingleCarController:
         return vc
 
     # ---------- 绿灯禁行专项控制（规则 2.25，移植自 controller0） ----------
+    # [场景] 绿灯禁行 | 任务：复位出口阻塞判断、驶入许可与绿灯起步状态
     def _reset_green_state(self):
         """清空绿灯禁行状态（初始化 / 场景重开时调用）。"""
         self._downstream_blocked = False
@@ -8717,6 +7691,7 @@ class SingleCarController:
         self._last_light_state = None
         self._start_conflict = False
 
+    # [场景] 绿灯禁行 | 任务：刷新本车道停止线距离与前方信号灯状态
     def _update_stop_line_context(self, msg: SimCarMsg, green: bool):
         """更新本车道停止线信息。
 
@@ -8754,6 +7729,7 @@ class SingleCarController:
             else float("inf")
         )
 
+    # [场景] 绿灯禁行 | 任务：出口阻塞→WAIT_GAP、红灯→WAIT_LIGHT、畅通→CRUISE
     def _update_green_hold_state(self, msg: SimCarMsg, pos: Vector3,
                                  yaw: float):
         """绿灯禁行（规则 2.25）状态切换。
@@ -8896,6 +7872,7 @@ class SingleCarController:
         self.state = DriveState.CRUISE
 
     # ---------- 无保护左转专项控制（规则 2.19，移植自 controller3） ----------
+    # [场景] 无保护左转 | 任务：复位左转信号锁存、越线判定与转向状态
     def _reset_left_turn(self):
         """清空无保护左转状态（初始化 / 场景重开时调用）。"""
         self._left_turn_committed = False  # 车头已越过停止线，必须通过路口
@@ -8912,397 +7889,12 @@ class SingleCarController:
         self._lt_prev_throttle = 0.0       # 上一帧油门（命令限幅用）
         self._lt_prev_brake = 0.0          # 上一帧刹车（命令限幅用）
 
-    def _left_turn_update_context(self, msg: SimCarMsg):
-        """每帧更新左转所需的道路匹配和车头到停止线距离。"""
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        self._lane_match = (nearest_lane_match(pos, yaw, self._lanes)
-                            if self._lanes else None)
-        ego_road_id = (self._lane_match[5]
-                       if self._lane_match is not None else None)
-        if self._static is not None:
-            _dist, ahead = nearest_stop_line_info(
-                self._static, pos, yaw, ego_road_id)
-        else:
-            ahead = float("inf")
-        half_len = msg.main_vehicle.length * 0.5
-        self._stop_line_front_dist = (ahead - half_len
-                                      if math.isfinite(ahead)
-                                      else float("inf"))
-
-    def _left_turn_light(self, msg: SimCarMsg):
-        """找本车左转用信号灯：优先按自车道路匹配，失败再退回最近灯。"""
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        ego_road_id = (self._lane_match[5]
-                       if self._lane_match is not None else None)
-        # 只认本车所在道路的灯。不做“最近灯”兜底——那可能拿到横向
-        # 道路的红灯，导致本车明明左转绿灯却一直停在停止线前。
-        return relevant_light(
-            msg, pos, yaw, self.cfg, ego_road_id,
-            require_road=bool(self._lanes),
-            max_dist=self.cfg.LEFT_TURN_LIGHT_RANGE)
-
-    def _left_turn_permission(self, light, left_state=None):
-        """按「左转方向的灯」判断能否左转，返回 (模式, 剩余绿灯时间)。
-
-        left_state 为多帧校验后的左转灯状态；None 时用当前帧原始状态。
-
-        目标车先直行接近路口，看到左转灯为绿灯时左转；左转红灯必须
-        停车等待。直行绿灯不能代替左转许可，否则会被判“违反交通信号”。
-        模式：
-            protected  —— 左转绿灯 + 直行非绿：受保护左转，不再让对向；
-            permissive —— 左转绿灯 + 直行绿灯：无保护左转，要让对向/横向；
-            yellow     —— 左转黄灯；
-            red        —— 左转红灯（即使直行绿灯也停）；
-            none       —— 没有匹配到信号灯。
-        """
-        if light is None:
-            return "none", None
-        left = left_state if left_state is not None else light.left_state
-        straight = light.straight_state
-        if left == TrafficLightState.GREEN:
-            if straight == TrafficLightState.GREEN:
-                return "permissive", min(light.left_remaining_time,
-                                         light.straight_remaining_time)
-            return "protected", light.left_remaining_time
-        if left == TrafficLightState.YELLOW:
-            return "yellow", light.left_remaining_time
-        # 左转红灯就是红灯，直行绿灯也不能作为左转许可。
-        return "red", None
-
-    def _verified_left_state(self, light):
-        """多帧校验左转灯：连续 N 帧一致才更新，避免单帧跳变误判。
-
-        未达到 N 帧时沿用上一次已确认状态；第一次出现（无历史）时先用
-        当前帧状态，保证接近路口时能及时减速。
-        """
-        if light is None:
-            self._lt_light_id = None
-            self._lt_left_hist = []
-            self._lt_verified_left = None
-            return None
-        if light.id != self._lt_light_id:
-            self._lt_light_id = light.id
-            self._lt_left_hist = []
-            self._lt_verified_left = None
-        self._lt_left_hist.append(light.left_state)
-        n = self.cfg.LEFT_TURN_LIGHT_CONFIRM_FRAMES
-        if len(self._lt_left_hist) > n:
-            self._lt_left_hist.pop(0)
-        if (len(self._lt_left_hist) == n
-                and all(s == self._lt_left_hist[0]
-                        for s in self._lt_left_hist)):
-            self._lt_verified_left = self._lt_left_hist[0]
-        return (self._lt_verified_left
-                if self._lt_verified_left is not None
-                else light.left_state)
-
-    def _trajectory_turns_left(self, msg: SimCarMsg) -> bool:
-        """推荐轨迹在前方 30m 内是否真的向左转（航向增加 ≥40°）。"""
-        traj = msg.trajectory
-        if len(traj) < 3:
-            return False
-        pts = [(p.x, p.y) for p in traj]
-        lengths = path_arc_lengths(pts)
-        pos = ego_pos(msg)
-        yaw0 = ego_yaw_rad(msg)
-        s, _ = closest_s_on_path(pts, lengths, pos)
-        total = lengths[-1]
-        end_s = min(total, s + 30.0)
-        last_heading = None
-        while s < end_s:
-            a = point_at_s(pts, lengths, s)
-            b = point_at_s(pts, lengths, min(total, s + 2.0))
-            if math.hypot(b[0] - a[0], b[1] - a[1]) < 0.30:
-                break
-            last_heading = math.atan2(b[1] - a[1], b[0] - a[0])
-            s += 2.0
-        if last_heading is None:
-            return False
-        # 看“前方 30m 处最终航向”，而不是途中任意一个点。变道进左转
-        # 专用道时航向也会短暂偏左，但随后会回正；只有真正左转才会在
-        # 前方 30m 处仍保持 ≥40° 的左偏。
-        return norm_angle(last_heading - yaw0) > math.radians(40.0)
-
-    def _left_turn_default_path(self, msg: SimCarMsg):
-        """没有终点时的兜底：从停止线起画一个 90° 左转圆弧再直行。"""
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        ax, ay = math.cos(yaw), math.sin(yaw)
-        if self._lane_match is not None:
-            pts_l, _w, seg, _t, _lat, _rid, _lid = self._lane_match
-            if seg + 1 < len(pts_l):
-                bx, by = pts_l[seg + 1]
-                gx, gy = bx - pts_l[seg][0], by - pts_l[seg][1]
-                n = math.hypot(gx, gy)
-                if n > 1e-9:
-                    gx, gy = gx / n, gy / n
-                    if gx * ax + gy * ay < 0.0:
-                        gx, gy = -gx, -gy
-                    ax, ay = gx, gy
-        ex, ey = -ay, ax
-        d = self._stop_line_front_dist
-        start_s = max(0.0, d) if math.isfinite(d) else 0.0
-        p0 = (pos.x + ax * start_s, pos.y + ay * start_s)
-        radius = 8.0
-        cx, cy = p0[0] + ex * radius, p0[1] + ey * radius
-        path = [p0]
-        for i in range(1, 25):
-            th = math.radians(90.0 * i / 24.0)
-            path.append((cx + radius * math.cos(th),
-                         cy + radius * math.sin(th)))
-        end = path[-1]
-        for i in range(1, 16):
-            path.append((end[0] + ex * i, end[1] + ey * i))
-        self._left_turn_path = path
-        self._left_turn_path_len = path_arc_lengths(path)
-        self._left_turn_checked = True
-        print(f"[left] 推荐轨迹不含左转且没有终点，生成默认左转圆弧："
-              f"起点=({p0[0]:.1f},{p0[1]:.1f}) 半径={radius:.0f}m")
-
-    def _left_turn_plan_fallback(self, msg: SimCarMsg):
-        """推荐轨迹不左转时，用「停止线 → 左转出口终点」生成一条左转路径。
-
-        AIC 部分场景的推荐轨迹只给到停止线/直行方向，车需要自己完成左转。
-        这里从停止线位置出发，以入口方向为起点切线、左转 90° 方向为终点
-        切线，生成三次贝塞尔左转路径；车头越过停止线后使用它。
-        """
-        if self._left_turn_checked:
-            return
-
-        if self._trajectory_turns_left(msg):
-            self._left_turn_checked = True
-            print("[left] 推荐轨迹已包含左转，按推荐轨迹行驶")
-            return
-
-        end = msg.scene_status.end_point
-        if end is None:
-            # 没有终点（或终点晚一帧才有）：接近停止线后生成默认左转弧，
-            # 保证车不会因为缺少终点数据一直直行。
-            d = self._stop_line_front_dist
-            if math.isfinite(d) and (d < 15.0 or self._left_turn_committed):
-                self._left_turn_default_path(msg)
-            return
-
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        ax, ay = math.cos(yaw), math.sin(yaw)
-        if self._lane_match is not None:
-            pts_l, _w, seg, _t, _lat, _rid, _lid = self._lane_match
-            if seg + 1 < len(pts_l):
-                bx, by = pts_l[seg + 1]
-                gx, gy = bx - pts_l[seg][0], by - pts_l[seg][1]
-                n = math.hypot(gx, gy)
-                if n > 1e-9:
-                    gx, gy = gx / n, gy / n
-                    if gx * ax + gy * ay < 0.0:
-                        gx, gy = -gx, -gy
-                    ax, ay = gx, gy
-
-        vx, vy = end.x - pos.x, end.y - pos.y
-        span = math.hypot(vx, vy)
-        cross = ax * vy - ay * vx      # >0：终点在行驶方向左侧
-        dot = ax * vx + ay * vy
-        if span < 4.0 or dot <= 0.0 or cross < 0.20 * span:
-            # 终点暂时不在左前方（可能是起始朝向未稳定），下一帧再试。
-            return
-
-        ex, ey = -ay, ax              # 左转后的出口方向
-        d = self._stop_line_front_dist
-        # 车头到停止线的距离 d；车头压线时车辆中心在当前位置沿车道
-        # 前方 d 米处，因此备用路径从那里开始，而不是从停止线本身开始。
-        start_s = (max(0.0, d) if math.isfinite(d) else 0.0)
-        p0 = (pos.x + ax * start_s, pos.y + ay * start_s)
-        p3 = (end.x, end.y)
-        span2 = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
-        if span2 < 10.0:
-            # 终点离停止线太近时沿出口方向外推，避免转弯半径过小
-            ext = (10.0 - span2) * 0.6
-            p3 = (p3[0] + ex * ext, p3[1] + ey * ext)
-        dist = math.hypot(p3[0] - p0[0], p3[1] - p0[1])
-        d0 = max(3.5, min(0.55 * dist, 14.0))
-        d3 = max(2.5, min(0.45 * dist, 12.0))
-        p1 = (p0[0] + ax * d0, p0[1] + ay * d0)
-        p2 = (p3[0] - ex * d3, p3[1] - ey * d3)
-        path = cubic_bezier_path(p0, p1, p2, p3, steps=64)
-        curv = polyline_max_curvature(path)
-        for factor in (1.3, 1.7):
-            if curv <= 0.40:
-                break
-            p2b = (p3[0] - ex * d3 * factor, p3[1] - ey * d3 * factor)
-            cand = cubic_bezier_path(p0, p1, p2b, p3, steps=64)
-            k = polyline_max_curvature(cand)
-            if k < curv:
-                path, curv = cand, k
-
-        self._left_turn_path = path
-        self._left_turn_path_len = path_arc_lengths(path)
-        self._left_turn_checked = True
-        print(f"[left] 推荐轨迹不含左转，生成备用左转路径："
-              f"起点=({p0[0]:.1f},{p0[1]:.1f}) 终点=({p3[0]:.1f},{p3[1]:.1f}) "
-              f"曲率 {curv:.3f}/m")
-
-    def _left_turn_gap_ok(self, msg: SimCarMsg) -> bool:
-        """预测自车沿推荐轨迹/备用左转路径通过时，与对向/横向车辆的安全距离。"""
-        if self._left_turn_path is not None:
-            pts = self._left_turn_path
-            lengths = self._left_turn_path_len
-        else:
-            traj = msg.trajectory
-            if len(traj) < 3:
-                return True
-            pts = [(p.x, p.y) for p in traj]
-            lengths = path_arc_lengths(pts)
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        s0, _ = closest_s_on_path(pts, lengths, pos)
-        horizon = self.cfg.LEFT_TURN_GAP_HORIZON
-        steps = 10
-        for k in range(1, steps + 1):
-            t = horizon * k / steps
-            s = min(lengths[-1], s0 + self.cfg.LEFT_TURN_PLAN_SPEED * t)
-            ex, ey = point_at_s(pts, lengths, s)
-            for ob in msg.obstacles:
-                if ob.type not in VEHICLE_TYPES:
-                    continue
-                head = -math.radians(ob.ori_z)
-                # 同向车交给跟车限速处理，这里只拦对向直行和横向来车。
-                if math.cos(norm_angle(head - yaw)) >= 0.3:
-                    continue
-                # 本车道正前方近距离的前车（包括正在左转的前车）由跟车
-                # 限速处理，不能当成对向冲突，否则会一直停在停止线前。
-                dx = ob.pos_x - pos.x
-                dy = ob.pos_y - pos.y
-                fwd = dx * math.cos(yaw) + dy * math.sin(yaw)
-                lat = abs(-dx * math.sin(yaw) + dy * math.cos(yaw))
-                if (fwd > 0.0 and lat < 2.0
-                        and math.hypot(dx, dy) < self.cfg.LEFT_TURN_FOLLOW_DIST):
-                    continue
-                px = ob.pos_x + ob.vel_x * t
-                py = ob.pos_y + ob.vel_y * t
-                if math.hypot(px - ex, py - ey) < self.cfg.LEFT_TURN_SAFE_GAP:
-                    return False
-        return True
-
-    def _left_turn_steer(self, msg: SimCarMsg) -> float:
-        """无保护左转的轨迹跟踪：纯追踪曲率 + 较小增益，避免低速摆头。
-
-        通用 steering_control 的前瞻只有 2m、增益 2.0，在停止线附近低速
-        修正时容易左右摆；左转轨迹半径小，摆动会被放大成绕圈。这里按
-        纯追踪曲率公式 κ=2sin(α)/Ld 计算前轮转角，前瞻随车速取 3m 起，
-        并叠加横向偏差项，稳定地贴住推荐轨迹（含 90° 左转弧）。
-        """
-        if self._left_turn_path is not None:
-            pts = self._left_turn_path
-            lengths = self._left_turn_path_len
-        elif len(msg.trajectory) >= 2:
-            pts = [(p.x, p.y) for p in msg.trajectory]
-            lengths = path_arc_lengths(pts)
-        else:
-            return steering_control(
-                ego_pos(msg), ego_yaw_rad(msg),
-                abs(msg.main_vehicle.speed), msg.trajectory, self.cfg)
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = abs(msg.main_vehicle.speed)
-        s, _ = closest_s_on_path(pts, lengths, pos)
-        total = lengths[-1]
-        look = max(3.0, min(1.4 * speed + 1.5, 8.0))
-        s_look = min(total, s + look)
-        tx, ty = point_at_s(pts, lengths, s_look)
-        alpha = norm_angle(math.atan2(ty - pos.y, tx - pos.x) - yaw)
-        ld = max(1e-3, math.hypot(tx - pos.x, ty - pos.y))
-        kappa = 2.0 * math.sin(alpha) / ld
-        delta = math.atan(self.cfg.LEFT_TURN_WHEELBASE * kappa)
-        # 仿真平台约定：steering 为负 → 左转。
-        steering = -math.degrees(delta) / 45.0
-
-        # 横向偏差修正：把车拉回轨迹（角度量，限幅后叠加）。
-        pxy = point_at_s(pts, lengths, s)
-        a = point_at_s(pts, lengths, max(0.0, s - 0.4))
-        b = point_at_s(pts, lengths, min(total, s + 0.4))
-        dx, dy = b[0] - a[0], b[1] - a[1]
-        n = math.hypot(dx, dy)
-        if n > 1e-9:
-            dx, dy = dx / n, dy / n
-            cross = dx * (pos.y - pxy[1]) - dy * (pos.x - pxy[0])
-            steering += math.degrees(math.atan(0.8 * cross)) / 45.0
-        # 左转阶段完全跟踪左转路径，不再叠加车道保持：车道保持会把车按
-        # 回入口车道，是“到了路口却不打左转”的常见原因。
-        return max(-1.0, min(1.0, steering))
-
-    def _left_turn_drive(self, speed: float, target: float):
-        """左转速度控制：按舒适加速度给油门/刹车，避免急加速/急刹。"""
-        err = target - speed
-        a_cmd = err * 0.8
-        if err > 0.0:
-            a_cmd += 0.2
-        a_cmd = max(-3.0, min(2.0, a_cmd))
-        if a_cmd >= 0.0:
-            return min(self.cfg.LEFT_TURN_THROTTLE_MAX, a_cmd / 3.0), 0.0
-        return 0.0, min(self.cfg.LEFT_TURN_BRAKE_MAX, -a_cmd / 5.0)
-
-    def _left_turn_limit(self, vc: VehicleControl,
-                         speed: float) -> VehicleControl:
-        """对油门/刹车命令做幅值与每帧变化率限制，抑制加速度超标。"""
-        thr = max(0.0, min(self.cfg.LEFT_TURN_THROTTLE_MAX, vc.throttle))
-        brk = max(0.0, min(1.0, vc.brake))
-        if speed > 1.0:
-            brk = min(brk, self.cfg.LEFT_TURN_BRAKE_MAX)
-        step = self.cfg.LEFT_TURN_CMD_SLEW
-        thr = max(self._lt_prev_throttle - step,
-                  min(self._lt_prev_throttle + step, thr))
-        brk = max(self._lt_prev_brake - step,
-                  min(self._lt_prev_brake + step, brk))
-        self._lt_prev_throttle = thr
-        self._lt_prev_brake = brk
-        vc.throttle = thr
-        vc.brake = brk
-        return vc
-
-    def _lt_wait_light(self, msg: SimCarMsg) -> VehicleControl:
-        """停止线前等待（红灯 / 让行）：停在停止线前 0-3m（目标 2m）。
-
-        跟踪「安全停车速度曲线」v_t = sqrt(2·a·s)，s 是车头到目标停车点
-        的剩余距离；无论进入检测区时速度多大，都会沿曲线收敛到停车点。
-        """
-        d = self._stop_line_front_dist
-        if not math.isfinite(d) or d <= 0.0:
-            # 停止线已在车后：不再为红灯急刹，按正常巡航通过路口
-            return self._control_cruise(msg)
-
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-
-        s = max(d - self.cfg.STOP_LINE_RANGE, 0.0)
-        if s <= 0.05:
-            # 已到达目标停车点：全力保持，确保车头停在 0-3m 区间内
-            vc.throttle = 0.0
-            vc.brake = 1.0
-            vc.steering = 0.0
-            return vc
-
-        v_profile = min(
-            self.cfg.LEFT_TURN_INTERSECTION_SPEED,
-            math.sqrt(2.0 * self.cfg.LEFT_TURN_APPROACH_DECEL * s))
-        v = msg.main_vehicle.speed
-        if v > v_profile + 0.15:
-            vc.throttle = 0.0
-            vc.brake = min(1.0, (v - v_profile) * 0.8)
-        elif v < v_profile - 0.15:
-            vc.throttle = min(0.4, (v_profile - v) * 0.5)
-            vc.brake = 0.0
-        else:
-            vc.throttle = 0.0
-            vc.brake = 0.0
-        vc.steering = self._left_turn_steer(msg)
-        return vc
-
+    # [场景] 无保护左转 | 任务：旧流程兼容入口，实际控制已交给 li.py 路口管线
     def _control_left_turn(self, msg: SimCarMsg) -> VehicleControl:
         """无保护左转：旧实现已移除，统一走 li.py 路口管线。"""
         return self._li_control(msg)
 
+    # [场景] 十字路口通行 | 任务：查询自车附近道路 id，用于信号灯道路匹配
     def _road_id_near(self, pos: Vector3, yaw: float | None = None) -> str:
         """自车所在道路 ID：优先车道索引，缺失时按道路中心线几何匹配。
 
@@ -9337,6 +7929,7 @@ class SingleCarController:
                 best = getattr(road_info, "id", "") or ""
         return best
 
+    # [场景] 十字路口通行 | 任务：选出本车道路前方信号灯并做多帧一致性校验
     def _select_signal(self, msg: SimCarMsg, pos: Vector3, yaw: float):
         """选择自车道路对应的交通信号灯；进入路口前锁存同一个灯。
 
@@ -9348,6 +7941,7 @@ class SingleCarController:
         cfg = self.cfg
         ego_road = self._road_id_near(pos, yaw)
 
+        # [十字路口通行 / 无保护左转] 信号灯 | 任务：按对象或 ID 找回当前帧同一盏灯
         def find_light(light):
             """按对象/ID 在当前帧的灯列表里找到同一个灯。"""
             if light is None:
@@ -9404,6 +7998,7 @@ class SingleCarController:
         self._cross_signal_latch = chosen
         return chosen
 
+    # [场景] 十字路口通行 | 任务：计算信号灯停止线的纵向距离
     def _light_stop_line_metrics(self, light, pos: Vector3,
                                  yaw: float):
         """信号灯对应停止线最近点的 ``(距离, 纵向, 横向)``。
@@ -9422,6 +8017,7 @@ class SingleCarController:
                         -dx * sin_y + dy * cos_y)
         return best
 
+    # [场景] 十字路口通行 | 任务：计算车头到停止线的前向距离
     def _light_stop_line_forward(self, light, pos: Vector3,
                                  yaw: float) -> float:
         """信号灯对应停止线相对自车的纵向距离（负值表示已在车后）。"""
@@ -9430,6 +8026,7 @@ class SingleCarController:
             return float("inf")
         return metrics[1]
 
+    # [场景] 十字路口通行 | 任务：提取指定信号灯对应的停止线点
     def _stop_line_points_for_light(self, light, pos: Vector3 | None = None,
                                     yaw: float | None = None):
         """信号灯对应的停止线点。
@@ -9475,6 +8072,7 @@ class SingleCarController:
         return []
 
     # ---------- 闯红灯判定（车头越线瞬间快照） ----------
+    # [场景] 十字路口通行 | 任务：复位闯红灯越线快照
     def _reset_line_crossing(self):
         """复位车头越线快照（场景重开/切换路口元素时调用）。"""
         self._line_cross_light_id = ""
@@ -9484,6 +8082,7 @@ class SingleCarController:
         self._line_cross_head_gap = float("inf")
         self._line_cross_recorded = False
 
+    # [场景] 十字路口通行 | 任务：车头越线瞬间记录灯态与车速快照
     def _record_head_crossing(self, light, state, head_gap: float,
                               speed: float, used_time: float):
         """记录车头越过停止线瞬间的灯态和车速，并判定闯红灯。
@@ -9523,6 +8122,7 @@ class SingleCarController:
                   f"预计扣 {5.0 * self._line_cross_speed:.1f} 分")
 
     # ---------- 十字路口起步变道 ----------
+    # [场景] 十字路口通行 | 任务：复位进入路口时的起步变道规划
     def _reset_cross_start_lane(self):
         """复位起步变道状态（场景重开时调用）。"""
         self._cross_start_lane_planned = False
@@ -9531,6 +8131,7 @@ class SingleCarController:
         self._cross_start_lane_s0 = 0.0
         self._cross_start_lane_id = ""
 
+    # [场景] 十字路口通行 | 任务：检查目标车道前后方是否净空
     def _cross_start_lane_clear(self, msg: SimCarMsg,
                                 lane_pts: list[Vector3], width: float,
                                 pos: Vector3, yaw: float) -> bool:
@@ -9562,6 +8163,7 @@ class SingleCarController:
                 return False
         return True
 
+    # [场景] 十字路口通行 | 任务：在相邻同向车道中挑选可换道的目标车道
     def _cross_start_lane_candidate(self, msg: SimCarMsg, lane,
                                     base_pts: list[Vector3], pos: Vector3,
                                     yaw: float, lane_attr: str,
@@ -9598,112 +8200,7 @@ class SingleCarController:
             return None
         return target_lane, target_pts
 
-    def _plan_cross_start_lane(self, msg: SimCarMsg, pos: Vector3,
-                               yaw: float, traj: list[Vector3]):
-        """进入十字路口元素时规划一次起步变道，锁存目标横向偏移。
-
-        规则允许两条道到达检查点，因此换道后直接沿新车道行驶，不再
-        并回原车道；整个变道只发生在虚线相邻的同向车道之间。
-        """
-        cfg = self.cfg
-        self._cross_start_lane_offset = None
-        self._cross_start_lane_side = 0.0
-        self._cross_start_lane_id = ""
-        base = self._nearest_lane5(pos, yaw)
-        if base is None:
-            print("[十字路口起步变道] 未匹配到本车道，保持原轨迹")
-            return
-        lane, base_pts, _ = base
-        left = self._cross_start_lane_candidate(
-            msg, lane, base_pts, pos, yaw,
-            "left_lane_id", "left_border",
-        )
-        right = self._cross_start_lane_candidate(
-            msg, lane, base_pts, pos, yaw,
-            "right_lane_id", "right_border",
-        )
-        side = str(cfg.CROSSROADS_START_LANE_SIDE).lower()
-        chosen = None
-        if side == "left":
-            chosen = left
-        elif side == "right":
-            chosen = right
-        else:
-            # auto：优先远离双黄线。某侧目标车道的外边界是中线（双黄
-            # 线）时改走另一侧；两侧条件相同时优先左侧（超车侧）。
-            def outer_yellow(cand, attr):
-                if cand is None:
-                    return False
-                return (
-                    self._cx_border_type(getattr(cand[0], attr, None))
-                    == LineType.MIDDLE_LINE.value
-                )
-
-            left_yellow = outer_yellow(left, "left_border")
-            right_yellow = outer_yellow(right, "right_border")
-            if left is not None and right is not None:
-                # 两侧都可用时优先远离双黄线；条件相同时走左侧（超车
-                # 侧，且与赛题示意图里相邻同向车道的位置一致）。
-                if left_yellow and not right_yellow:
-                    chosen = right
-                else:
-                    chosen = left
-            elif left is not None:
-                chosen = left
-            else:
-                chosen = right
-        if chosen is None:
-            print("[十字路口起步变道] 无可用相邻同向车道，保持原车道")
-            return
-        target_lane, target_pts = chosen
-        idx = closest_point_index(traj, pos)
-        target_off = self._offset_of5(target_pts, traj, idx)
-        if abs(target_off) < cfg.CROSSROADS_START_LANE_MIN_SHIFT:
-            print(f"[十字路口起步变道] 横向偏移过小 "
-                  f"{target_off:+.2f}m，保持原车道")
-            return
-        if abs(target_off) > cfg.CROSSROADS_START_LANE_MAX_SHIFT:
-            print(f"[十字路口起步变道] 横向偏移过大 "
-                  f"{target_off:+.2f}m，保持原车道")
-            return
-        # 向原车道一侧内收，避免贴着新车道外侧的双黄线/边线行驶
-        inset = min(cfg.CROSSROADS_START_LANE_INSET,
-                    abs(target_off) * 0.3)
-        target_off -= math.copysign(inset, target_off)
-        cum = arc_lengths5(traj)
-        ego_s = cum[min(idx, len(cum) - 1)]
-        self._cross_start_lane_offset = target_off
-        self._cross_start_lane_side = math.copysign(1.0, target_off)
-        self._cross_start_lane_s0 = ego_s
-        self._cross_start_lane_id = getattr(target_lane, "id", "") or ""
-        print(f"[十字路口起步变道] 目标车道={self._cross_start_lane_id} "
-              f"横向偏移={target_off:+.2f}m 起点弧长={ego_s:.1f}m "
-              f"过渡={cfg.CROSSROADS_START_LANE_RAMP:.0f}m")
-
-    def _cross_start_lane_override(self, msg: SimCarMsg, pos: Vector3,
-                                   traj: list[Vector3]):
-        """按锁存的起步变道偏移生成参考轨迹；不需要变道时返回 None。"""
-        cfg = self.cfg
-        if not cfg.CROSSROADS_START_LANE_CHANGE:
-            return None
-        if not traj or len(traj) < 3:
-            return None
-        if not self._cross_start_lane_planned:
-            self._cross_start_lane_planned = True
-            self._plan_cross_start_lane(
-                msg, pos, ego_yaw_rad(msg), traj)
-        offset = self._cross_start_lane_offset
-        if offset is None:
-            return None
-        ramp = max(6.0, cfg.CROSSROADS_START_LANE_RAMP)
-        cum = arc_lengths5(traj)
-        total = cum[-1]
-        start = self._cross_start_lane_s0 + ramp
-        if total - start < 1.0:
-            return None
-        return offset_trajectory_lateral(
-            traj, start, total, offset, ramp=ramp)
-
+    # [场景] 十字路口通行 / 无保护左转 | 任务：交给 li.py 路口管线完成选灯、停车、让行与转向
     def _li_control(self, msg: SimCarMsg) -> VehicleControl:
         """十字路口 / 无保护左转：交给 li.py 路口管线。"""
         if self._li_intersection is None:
@@ -9711,11 +8208,13 @@ class SingleCarController:
             return self._control_cruise(msg)
         return self._li_intersection.step(msg)
 
+    # [场景] 十字路口通行 | 任务：兼容入口，实际控制已走 _li_control
     def _control_crossroads(self, msg: SimCarMsg,
                             left_turn: bool = False) -> VehicleControl:
         """十字路口：旧实现已移除，统一走 li.py 路口管线。"""
         return self._li_control(msg)
 
+    # [场景] 左侧车道超车 | 任务：找本车道前方需要超越的车辆
     def _find_overtake_front(self, msg: SimCarMsg, pos: Vector3, yaw: float):
         """找前方尚未横向错开的前车，返回 ``(ob, 纵向距离, 横向距离)``。
 
@@ -9749,73 +8248,8 @@ class SingleCarController:
                 best = (ob, forward, lateral)
         return best
 
-    def _find_same_lane_front(self, msg: SimCarMsg, pos: Vector3,
-                              yaw: float):
-        """找正前方、横向仍在同一车道内的最近前车。"""
-        front_types = {
-            ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
-            ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
-        }
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        best = None
-        best_forward = float("inf")
-        for ob in msg.obstacles:
-            if ob.type not in front_types:
-                continue
-            dx = ob.pos_x - pos.x
-            dy = ob.pos_y - pos.y
-            forward = dx * cos_y + dy * sin_y
-            if forward <= 0:
-                continue
-            lateral = abs(-dx * sin_y + dy * cos_y)
-            if lateral > 2.0:
-                continue
-            if forward < best_forward:
-                best = (ob, forward, lateral)
-                best_forward = forward
-        return best
-
-    def _target_lane_clear(self, msg: SimCarMsg, pos: Vector3,
-                           yaw: float, center_lateral: float) -> bool:
-        """检查目标车道中心附近是否有其他车辆。
-
-        ``center_lateral`` 为目标车道中心相对自车航向的横向位置：
-        向左变道时为 +车道中心距，回原车道时为 -车道中心距。
-        """
-        vehicle_types = {
-            ObstacleType.CAR, ObstacleType.TRUCK, ObstacleType.BUS,
-            ObstacleType.SPECIAL_VEHICLE, ObstacleType.MOTORCYCLE,
-            ObstacleType.RIDER, ObstacleType.BICYCLE,
-        }
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        ego_v = msg.main_vehicle.speed
-        for ob in msg.obstacles:
-            if ob.type not in vehicle_types:
-                continue
-            dx = ob.pos_x - pos.x
-            dy = ob.pos_y - pos.y
-            forward = dx * cos_y + dy * sin_y
-            lateral = -dx * sin_y + dy * cos_y
-            if abs(lateral - center_lateral) > self.cfg.OVERTAKE_TARGET_HALF_WIDTH:
-                continue
-            if not (-self.cfg.OVERTAKE_TARGET_BACK
-                    <= forward <= self.cfg.OVERTAKE_TARGET_AHEAD):
-                continue
-            ob_v = front_speed_scalar(ob)
-            if forward >= 0.0:
-                # 前方车辆：太近或比自己慢（会追上）都不安全
-                if (forward < self.cfg.OVERTAKE_TARGET_MIN_GAP
-                        or ob_v < ego_v - 0.5):
-                    return False
-            else:
-                # 后方车辆：太近或比自己快（会追上来）都不安全
-                gap = -forward
-                if (gap < self.cfg.OVERTAKE_TARGET_MIN_GAP
-                        or ob_v > ego_v + 0.5):
-                    return False
-        return True
-
     # ---------- 左侧车道超车（规则 2.14，移植自 controller5） ----------
+    # [泊车] 状态复位 | 任务：复位车位、阶段、规划路径与揉库计数
     def _reset_park(self):
         """清空通用/异形泊车规划状态（初始化 / 切换场景时调用）。"""
         self._park_phase = ParkPhase.APPROACH
@@ -9893,6 +8327,7 @@ class SingleCarController:
         # controller7 垂直泊车流程状态（规则 2.21）
         self._reset_park7_state()
 
+    # [场景] 左侧车道超车 | 任务：复位超车阶段、变道进度与终点车道统计
     def _reset_overtake5(self):
         self._ot_phase = OvertakePhase.FOLLOW
         self._ot_shift_start_arc = 0.0
@@ -9923,6 +8358,7 @@ class SingleCarController:
         if not self._lane_index:
             self._build_lane_index5(self._static)
 
+    # [场景] 左侧车道超车 | 任务：建立车道中心线/边界索引
     def _build_lane_index5(self, static: SceneStaticData | None):
         self._lane_index = []
         self._lane_by_id = {}
@@ -9938,6 +8374,7 @@ class SingleCarController:
                 self._lane_by_id[lane.id] = item
 
     @staticmethod
+    # [场景] 左侧车道超车 | 任务：取路径指定下标处的切向角
     def _path_tangent5(path: list[Vector3], idx: int) -> tuple[float, float]:
         a = path[max(idx - 1, 0)]
         b = path[min(idx + 1, len(path) - 1)]
@@ -9947,6 +8384,7 @@ class SingleCarController:
             return 1.0, 0.0
         return dx / n, dy / n
 
+    # [场景] 左侧车道超车 | 任务：按位置和航向匹配最近车道
     def _nearest_lane5(self, pos: Vector3, yaw: float | None = None):
         best = None
         best_lat = float("inf")
@@ -9967,18 +8405,21 @@ class SingleCarController:
         return best
 
     @staticmethod
+    # [场景] 左侧车道超车 | 任务：提取车道左右边界点列
     def _border_points5(lane, attr: str) -> list[Vector3]:
         border = getattr(lane, attr, None)
         points = getattr(border, "path_points", None) or []
         return [Vector3(p.x, p.y, 0.0) for p in points]
 
     @staticmethod
+    # [场景] 左侧车道超车 | 任务：计算两条折线之间的横向偏移量
     def _offset_of5(path_pts: list[Vector3], ref_pts: list[Vector3],
                     ref_idx: int) -> float:
         p = ref_pts[min(ref_idx, len(ref_pts) - 1)]
         cte, _ = cross_track_error(path_pts, p)
         return -cte
 
+    # [场景] 左侧车道超车 | 任务：判断推荐轨迹是否已驶出本车道
     def _trajectory_leaves_lane5(self, traj: list[Vector3],
                                  lane_pts: list[Vector3],
                                  lane_cum: list[float],
@@ -9995,6 +8436,7 @@ class SingleCarController:
                 return True
         return False
 
+    # [场景] 左侧车道超车 | 任务：寻找可用的高速（左）车道
     def _find_left_lane5(self, base_lane, base_pts: list[Vector3],
                          pos: Vector3):
         base_idx = closest_point_index(base_pts, pos)
@@ -10017,6 +8459,7 @@ class SingleCarController:
                 best = (lane, pts, cum)
         return best
 
+    # [场景] 左侧车道超车 | 任务：确定回到终点车道的最终横向偏移
     def _resolve_final_offset5(self, msg: SimCarMsg,
                                ref_pts: list[Vector3]) -> float:
         ep = msg.scene_status.end_point
@@ -10042,6 +8485,7 @@ class SingleCarController:
         return self._ot_base_offset
 
     @staticmethod
+    # [场景] 左侧车道超车 | 任务：计算终点检查点在参考线上的弧长
     def _resolve_finish_arc5(msg: SimCarMsg, ref_pts: list[Vector3],
                              ref_cum: list[float]) -> float:
         ep = msg.scene_status.end_point
@@ -10050,6 +8494,7 @@ class SingleCarController:
             return arc
         return ref_cum[-1]
 
+    # [场景] 左侧车道超车 | 任务：测量车道宽度、可横移量与变道纵向距离
     def _measure_overtake_geometry5(self, msg: SimCarMsg,
                                     traj: list[Vector3],
                                     pos: Vector3, yaw: float):
@@ -10196,6 +8641,7 @@ class SingleCarController:
             f"use_lane_path={self._ot_use_lane_path}"
         )
 
+    # [场景] 左侧车道超车 | 任务：抑制超车过程中车角压线
     def _overtake_corner_protection5(self, msg: SimCarMsg,
                                      ref_pts: list[Vector3],
                                      steer: float) -> float:
@@ -10234,12 +8680,14 @@ class SingleCarController:
         return steer
 
     @staticmethod
+    # [场景] 左侧车道超车 | 任务：按障碍物 id 查找目标前车
     def _ot_find_obstacle5(msg: SimCarMsg, ob_id: int):
         for ob in msg.obstacles:
             if ob.id == ob_id:
                 return ob
         return None
 
+    # [场景] 左侧车道超车 | 任务：跟踪本车道前车的位置与速度
     def _ot_track_front5(self, msg: SimCarMsg, ref_pts: list[Vector3],
                          ref_cum: list[float], ego_arc: float):
         cfg = self.cfg
@@ -10280,6 +8728,7 @@ class SingleCarController:
         v_along = max(0.0, ob.vel_x * tx + ob.vel_y * ty)
         return ob, arc, v_along
 
+    # [场景] 左侧车道超车 | 任务：检查左车道前后方是否允许变道
     def _ot_left_clear5(self, msg: SimCarMsg, ref_pts: list[Vector3],
                         ref_cum: list[float], ego_arc: float) -> bool:
         target = self._ot_left_target
@@ -10301,6 +8750,7 @@ class SingleCarController:
                 return False
         return True
 
+    # [场景] 左侧车道超车 | 任务：按回并后剩余距离限制车速
     def _ot_return_speed_cap5(self, remaining_after: float) -> float:
         cfg = self.cfg
         left = self._ot_left_target
@@ -10330,6 +8780,7 @@ class SingleCarController:
             )
         return max(4.0, min(cfg.OVERTAKE_MAX_SPEED, v))
 
+    # [场景] 左侧车道超车 | 任务：规划 S 形左变道的纵向距离与横向目标
     def _ot_plan_shift5(self, speed: float, delta: float) -> float:
         cfg = self.cfg
         v = max(min(speed, cfg.OVERTAKE_SHIFT_SPEED), 4.0)
@@ -10338,6 +8789,7 @@ class SingleCarController:
         return max(cfg.OVERTAKE_SHIFT_MIN_DIST,
                    min(cfg.OVERTAKE_SHIFT_MAX_DIST, length))
 
+    # [场景] 左侧车道超车 | 任务：规划回原车道的横向过渡
     def _ot_plan_return_shift5(self, speed: float, delta: float) -> float:
         cfg = self.cfg
         v = max(min(speed, cfg.OVERTAKE_MAX_SPEED), 4.0)
@@ -10346,6 +8798,7 @@ class SingleCarController:
         return max(cfg.OVERTAKE_RETURN_MIN_SHIFT_DIST,
                    min(cfg.OVERTAKE_SHIFT_MAX_DIST, length))
 
+    # [场景] 左侧车道超车 | 任务：启动一次变道并记录起始弧长与目标偏移
     def _ot_begin_shift5(self, ego_arc: float, speed: float,
                          cte_from: float, cte_to: float,
                          phase: OvertakePhase):
@@ -10362,6 +8815,7 @@ class SingleCarController:
                 speed, cte_to - cte_from,
             )
 
+    # [场景] 左侧车道超车 | 任务：按已行驶弧长插值当前横向偏移
     def _ot_offset_at5(self, arc: float) -> float:
         phase = self._ot_phase
         base = self._ot_base_offset
@@ -10386,6 +8840,7 @@ class SingleCarController:
             ) * u
         return final
 
+    # [场景] 左侧车道超车 | 任务：按当前偏移重建参考路径点列
     def _ot_build_reference5(self) -> list[Vector3]:
         ref: list[Vector3] = []
         for i, p in enumerate(self._ot_ref_path):
@@ -10394,6 +8849,7 @@ class SingleCarController:
             ref.append(Vector3(p.x - ty * off, p.y + tx * off, p.z))
         return ref
 
+    # [场景] 左侧车道超车 | 任务：判断前车是否仍在自车目标车道内
     def _ot_front_in_lane5(self, msg: SimCarMsg, ref_pts: list[Vector3],
                            ref_cum: list[float], ego_arc: float,
                            lane_off: float):
@@ -10431,6 +8887,7 @@ class SingleCarController:
                 best = (bumper, v_along)
         return best
 
+    # [场景] 左侧车道超车 | 任务：计算自车与前车的保险杠间距
     def _ot_obstacle_gap5(self, msg: SimCarMsg, pos: Vector3,
                           yaw: float) -> float:
         best = float("inf")
@@ -10442,6 +8899,7 @@ class SingleCarController:
             )
         return best
 
+    # [场景] 左侧车道超车 | 任务：踏板限幅/斜率限制，保证 |a|≤5
     def _ot_pedals5(self, throttle: float, brake: float):
         cfg = self.cfg
         if self._ot_phase in (OvertakePhase.SHIFT_LEFT,
@@ -10469,6 +8927,7 @@ class SingleCarController:
         self._lane_last_brake = brake
         return throttle, brake
 
+    # [场景] 左侧车道超车 | 任务：跟车→左变道→超越→回原车道→终点停车的状态机
     def _control_overtake5(self, msg: SimCarMsg) -> VehicleControl:
         """左侧车道超车（规则 2.14，controller5 移植）。
 
@@ -10828,335 +9287,8 @@ class SingleCarController:
         self._record_line_margin(msg, pos)
         return vc
 
-    def _reset_overtake_steering(self, anomaly: bool = False):
-        """清零超车专用转向状态，防止上一阶段的左转量残留。"""
-        self._steer_f = 0.0
-        self._steer_cmd = 0.0
-        self._overtake_left_steer_time = 0.0
-        if anomaly:
-            self._overtake_steer_reset_count += 1
-
-    def _update_overtake_maneuver(self, msg: SimCarMsg, pos: Vector3,
-                                  yaw: float):
-        """主动超车横向偏移状态机。
-
-        IDLE    → 发现同车道慢车且距离 < 75m，进入 LEFT；
-        LEFT    → 横向偏移目标 = 车道中心距，向左进入高速车道；
-        PASS    → 已在左车道，保持偏移；纵向 >50m、横向 >2.5m 且原车道
-                  安全后进入 RETURN；
-        RETURN  → 横向偏移目标回 0，禁止继续左转，向右回正；
-        STRAIGHT→ 回正完成，清零一次转向，恢复车道保持，到终点停车。
-        """
-        if self._overtake_current_lane_id is None:
-            lane_id = self._nearest_lane_id(pos)
-            self._overtake_current_lane_id = lane_id
-            w = self._lane_widths.get(lane_id or "", 0.0)
-            left_id = self._lane_left_ids.get(lane_id or "", "")
-            wl = self._lane_widths.get(left_id, 0.0)
-            if w > 0.0 and wl > 0.0:
-                self._overtake_lane_offset = (w + wl) * 0.5
-
-        target_ob = None
-        if self._overtake_target_id is not None:
-            target_ob = next(
-                (ob for ob in msg.obstacles
-                 if ob.id == self._overtake_target_id),
-                None,
-            )
-
-        if self._overtake_phase == "IDLE":
-            front = self._find_same_lane_front(msg, pos, yaw)
-            if front is not None:
-                ob, forward, _lateral = front
-                front_v = front_speed_scalar(ob)
-                ego_v = msg.main_vehicle.speed
-                if (forward < self.cfg.OVERTAKE_START_DIST
-                        and ob.id not in self._overtake_overtaken_ids
-                        and (ego_v > front_v + 0.5 or front_v < 3.0)
-                        and self._target_lane_clear(
-                            msg, pos, yaw, self._overtake_lane_offset,
-                        )):
-                    self._overtake_target_id = ob.id
-                    self._overtake_front_lane_id = self._nearest_lane_id(
-                        Vector3(ob.pos_x, ob.pos_y, ob.pos_z)
-                    )
-                    self._overtake_phase = "LEFT"
-                    self._overtake_offset_target = (
-                        self._overtake_lane_offset
-                    )
-
-        elif self._overtake_phase == "LEFT":
-            self._overtake_offset_target = self._overtake_lane_offset
-            # 横向偏移基本到位后进入 PASS，清零之前用于左转的转向状态
-            if (self._overtake_offset_cmd
-                    >= self._overtake_lane_offset - 0.10):
-                self._overtake_phase = "PASS"
-                self._reset_overtake_steering()
-
-        elif self._overtake_phase == "PASS":
-            self._overtake_offset_target = self._overtake_lane_offset
-            forward = None
-            lateral = None
-            if target_ob is not None:
-                cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-                dx = target_ob.pos_x - pos.x
-                dy = target_ob.pos_y - pos.y
-                forward = dx * cos_y + dy * sin_y
-                lateral = abs(-dx * sin_y + dy * cos_y)
-                # 只统计“并排通过”附近的横向距离
-                if abs(forward) < 5.0:
-                    self._min_target_lateral = min(
-                        self._min_target_lateral, lateral
-                    )
-
-            lane_ok = self._target_lane_clear(
-                msg, pos, yaw, -self._overtake_lane_offset,
-            )
-            if target_ob is None:
-                return_ready = lane_ok
-            else:
-                long_ok = forward < -self.cfg.OVERTAKE_RETURN_MARGIN
-                lat_ok = (
-                    lateral >= self.cfg.OVERTAKE_RETURN_LATERAL_MARGIN
-                )
-                return_ready = long_ok and lat_ok and lane_ok
-            if return_ready:
-                self._overtake_phase = "RETURN"
-                self._overtake_offset_target = 0.0
-                # 进入回并阶段先清零转向，禁止残留左转
-                self._reset_overtake_steering()
-
-        elif self._overtake_phase == "RETURN":
-            self._overtake_offset_target = 0.0
-            done = self._overtake_offset_cmd <= 0.05
-            if done and msg.trajectory:
-                _, _, _, cross, path_yaw = closest_segment_projection(
-                    msg.trajectory, pos
-                )
-                heading_err = norm_angle(yaw - path_yaw)
-                if (abs(cross) > self.cfg.OVERTAKE_RETURN_DONE_CROSS
-                        or abs(heading_err)
-                        > self.cfg.OVERTAKE_RETURN_DONE_HEADING):
-                    done = False
-            if done:
-                self._overtake_phase = "STRAIGHT"
-                self._overtake_offset_cmd = 0.0
-                self._overtake_return_done = True
-                if self._overtake_target_id is not None:
-                    self._overtake_overtaken_ids.add(
-                        self._overtake_target_id
-                    )
-                self._overtake_target_id = None
-                # 回并完成时强制清一次转向，之后恢复车道保持
-                self._reset_overtake_steering()
-
-        elif self._overtake_phase == "STRAIGHT":
-            self._overtake_offset_target = 0.0
-            self._overtake_offset_cmd = 0.0
-
-        step = max(
-            1e-3, self.cfg.OVERTAKE_LATERAL_RATE * self._dt
-        )
-        if self._overtake_offset_target > self._overtake_offset_cmd:
-            self._overtake_offset_cmd = min(
-                self._overtake_offset_target,
-                self._overtake_offset_cmd + step,
-            )
-        else:
-            self._overtake_offset_cmd = max(
-                self._overtake_offset_target,
-                self._overtake_offset_cmd - step,
-            )
-        self._max_overtake_offset = max(
-            self._max_overtake_offset, self._overtake_offset_cmd
-        )
-
-    def _overtake_target_speed(self, msg: SimCarMsg) -> float:
-        """左侧超车目标速度：限速牌 / 曲率 / 未横向错开前车的纵向间距。
-
-        - 默认 60km/h，有标志时按标志；
-        - 变道/超车轨迹按 2.5m/s² 横向加速度限速；
-        - 前车纵向间距 11m 内开始收敛，6m 时跟前车同速；
-        - 一旦横向中心距超过“两车半宽+0.5m”，立即解除前车限速，
-          允许高速完成超越。
-        """
-        traj = msg.trajectory
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        self._detect_speed_limit(msg, pos, yaw)
-
-        if self._start_lane_id is None:
-            self._start_lane_id = self._nearest_lane_id(pos)
-        ep = msg.scene_status.end_point
-        if ep is not None and self._end_lane_id is None:
-            self._end_lane_id = self._nearest_lane_id(ep)
-
-        self._update_overtake_maneuver(msg, pos, yaw)
-
-        if not traj or len(traj) < 3:
-            self._last_cross_track = 0.0
-            v_curve = self.cfg.OVERTAKE_SPEED
-        else:
-            i, _, _, cross, _ = closest_segment_projection(traj, pos)
-            self._last_cross_track = cross
-            horizon = max(
-                self.cfg.OVERTAKE_CURVE_LOOKAHEAD,
-                max(msg.main_vehicle.speed, 1.0) * 2.0,
-            )
-            curv = max_curvature_ahead(traj, i, horizon)
-            if curv > 1e-4:
-                v_curve = math.sqrt(self.cfg.OVERTAKE_LAT_ACCEL / curv)
-            else:
-                v_curve = self.cfg.OVERTAKE_SPEED
-
-        limit = self._control_limit_kmh
-        margin = max(
-            self.cfg.SPEED_LIMIT_MIN_MARGIN_KMH,
-            limit * self.cfg.SPEED_LIMIT_MARGIN_RATIO,
-        )
-        v_sign = max(0.0, (limit - margin) / 3.6)
-
-        v_front = self.cfg.TARGET_SPEED
-        front_info = self._find_overtake_front(msg, pos, yaw)
-        if front_info is not None:
-            front, forward, _ = front_info
-            self._last_front_gap = forward
-            self._min_front_gap = min(self._min_front_gap, forward)
-            front_v = front_speed_scalar(front)
-            if forward < self.cfg.OVERTAKE_SAFE_GAP:
-                v_front = max(
-                    0.0,
-                    front_v
-                    + max(0.0, forward - self.cfg.OVERTAKE_MIN_GAP) * 0.5,
-                )
-        else:
-            self._last_front_gap = float("inf")
-
-        if ep is not None:
-            d = distance_2d(pos, ep)
-            self._last_end_distance = d
-            self._min_end_distance = min(self._min_end_distance, d)
-        else:
-            self._last_end_distance = float("inf")
-
-        target = min(
-            self.cfg.OVERTAKE_SPEED,
-            self.cfg.TARGET_SPEED,
-            v_curve,
-            v_sign,
-            v_front,
-        )
-
-        # 回到原车道后开始按终点减速，保证超车结束时车辆能停稳
-        if (self._overtake_stop_at_end
-                and self._overtake_return_done and ep is not None):
-            d_stop = self._last_end_distance
-            if d_stop < self.cfg.OVERTAKE_STOP_DIST:
-                v_stop = math.sqrt(max(
-                    0.0,
-                    2.0 * self.cfg.OVERTAKE_STOP_PROFILE_DECEL
-                    * max(d_stop - self.cfg.STOP_REACH_DIST, 0.0),
-                ))
-                target = min(target, v_stop)
-        return target
-
-    def _control_overtake(self, msg: SimCarMsg) -> VehicleControl:
-        # 推荐轨迹若没有真正到终点，补一段到 end_point，确保最后进入
-        # 目标车道；距离太远时不动，交给自检日志提示场景数据问题。
-        ctrl_msg = msg
-        ep = msg.scene_status.end_point
-        if ep is not None and msg.trajectory:
-            d_end = distance_2d(msg.trajectory[-1], ep)
-            if 1.0 < d_end <= 15.0:
-                extended = list(msg.trajectory) + [ep]
-                if hasattr(msg, "model_copy"):
-                    ctrl_msg = msg.model_copy(update={"trajectory": extended})
-                else:
-                    ctrl_msg = copy.copy(msg)
-                    ctrl_msg.trajectory = extended
-
-        raw_target = self._overtake_target_speed(ctrl_msg)
-
-        # 到达终点附近就锁存刹车，直到停稳（即使极端情况下还没完成回并，
-        # 也优先保证停车，避免冲出终点）。
-        if self._overtake_stop_at_end and ep is not None:
-            d_stop = distance_2d(ego_pos(ctrl_msg), ep)
-            if d_stop <= self.cfg.OVERTAKE_STOP_TRIGGER:
-                self._overtake_stop_armed = True
-            if self._overtake_stop_armed:
-                if ctrl_msg.main_vehicle.speed <= 0.05:
-                    self._overtake_stopped = True
-                vc = VehicleControl()
-                vc.gear = GearMode.DRIVE
-                vc.throttle = 0.0
-                vc.brake = 1.0
-                vc.steering = 0.0
-                return vc
-
-        sign_hard = max(
-            0.0,
-            (self._control_limit_kmh
-             - self.cfg.SPEED_LIMIT_HARD_MARGIN_KMH) / 3.6,
-        )
-        hard_limit = min(self.cfg.OVERTAKE_HARD_SPEED_MPS, sign_hard)
-        vc = self._control_speed_regulated(
-            ctrl_msg, raw_target, u_turn=False,
-            hard_speed_limit_mps=hard_limit,
-            line_warn=self.cfg.OVERTAKE_LINE_WARN_DIST,
-            line_critical=self.cfg.OVERTAKE_LINE_CRITICAL_DIST,
-            line_bias_gain=self.cfg.OVERTAKE_LINE_BIAS_GAIN,
-            lateral_offset=self._overtake_offset_cmd,
-            decel_limit=(self.cfg.OVERTAKE_STOP_DECEL
-                         if self._overtake_return_done else None),
-        )
-
-        # ---- 超车完成阶段转向保护（只改左侧超车，不影响其他场景） ----
-        now = ctrl_msg.scene_status.used_time
-        raw_steer = vc.steering
-
-        # 持续左偏检测：PASS/RETURN 阶段仍在向左打方向超过阈值，重置转向
-        if (self._overtake_phase in ("PASS", "RETURN")
-                and raw_steer < -self.cfg.OVERTAKE_LEFT_STEER_EPS):
-            self._overtake_left_steer_time += self._dt
-        else:
-            self._overtake_left_steer_time = 0.0
-
-        if (self._overtake_left_steer_time
-                > self.cfg.OVERTAKE_LEFT_STEER_MAX_TIME):
-            self._overtake_steer_hold_until = (
-                now + self.cfg.OVERTAKE_STEER_HOLD_TIME
-            )
-            self._reset_overtake_steering(anomaly=True)
-
-        if now < self._overtake_steer_hold_until:
-            # 异常回正期：强制方向盘回 0
-            vc.steering = 0.0
-            self._steer_f = 0.0
-            self._steer_cmd = 0.0
-        elif self._overtake_phase == "PASS":
-            # 已完成左移，只允许很小的左修正，禁止持续大角度左转
-            vc.steering = max(
-                vc.steering, -self.cfg.OVERTAKE_PASS_MAX_LEFT_STEER
-            )
-            self._steer_f = vc.steering
-            self._steer_cmd = vc.steering
-        elif self._overtake_phase == "RETURN":
-            # 回并阶段限制左转量，允许向右回正和必要的轻微修正
-            vc.steering = max(
-                vc.steering, -self.cfg.OVERTAKE_RETURN_MAX_LEFT_STEER
-            )
-            self._steer_f = vc.steering
-            self._steer_cmd = vc.steering
-        # STRAIGHT 阶段不再强制 0：回并完成时已清零一次，
-        # 之后恢复正常车道保持，避免方向盘锁死导致驶出车道。
-
-        over = max(
-            0.0, ctrl_msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh
-        )
-        self._max_over_limit_kmh = max(self._max_over_limit_kmh, over)
-        return vc
-
     # ---------- 限速行驶专项控制 ----------
+    # [场景] 限速行驶 | 任务：解析 SpeedLimit|xx 标志中的限速值
     def _parse_speed_limit_kmh(self, ob) -> float | None:
         """解析限速牌 ObstacleInfo.extra_info，格式如 ``SpeedLimit|30``（km/h）。"""
         text = getattr(ob, "extra_info", None) or ""
@@ -11177,6 +9309,7 @@ class SingleCarController:
         value = float(match.group(0))
         return value if 0.0 < value <= 200.0 else None
 
+    # [场景] 限速行驶 | 任务：在自车前方搜索并锁定当前生效的限速牌
     def _detect_speed_limit(self, msg: SimCarMsg, pos: Vector3, yaw: float):
         """识别自车附近/前方的限速牌，更新当前限速与预瞄限速。
 
@@ -11232,6 +9365,7 @@ class SingleCarController:
         self._control_limit_kmh = control
         self._last_limit_kmh = control
 
+    # [场景] 限速行驶 | 任务：取限速的 88%（至少低 3km/h）作为目标速度
     def _speed_limit_target_speed(self, msg: SimCarMsg) -> float:
         """限速行驶目标速度 = min(限速目标, 弯道限速, 默认巡航上限)。"""
         traj = msg.trajectory
@@ -11260,6 +9394,7 @@ class SingleCarController:
         v_limit = max(0.0, (limit - margin) / 3.6)
         return min(self.cfg.TARGET_SPEED, v_limit, v_curve)
 
+    # [场景] 限速行驶 | 任务：限速牌识别+弯道限速+硬超速保护
     def _control_speed_limit(self, msg: SimCarMsg) -> VehicleControl:
         # 重开场景时 used_time 会回退，限速状态回到默认值再重新识别
         if (self._last_time is not None
@@ -11323,6 +9458,8 @@ class SingleCarController:
         return vc
 
     # ---------- U 型弯 / 限速行驶共用的纵向 + 横向控制 ----------
+    # 通用轨迹跟踪核心：车辆直行/转弯/路口/匝道等共用
+    # [通用] 受控巡航内核 | 任务：曲率限速+自适应踏板+加速度保护+禁压线，供多场景复用
     def _control_speed_regulated(
         self,
         msg: SimCarMsg,
@@ -11504,6 +9641,7 @@ class SingleCarController:
         self._max_abs_cross = max(self._max_abs_cross, abs(self._last_cross_track))
         return vc
 
+    # [总控] 场景报告 | 任务：场景结束时汇总用时、压线、超速、加速度与各场景自检
     def report(self):
         """场景结束后打印评分自检结果。"""
         if self._saw_stop:
@@ -12466,6 +10604,7 @@ class SingleCarController:
                     "检查 OVERTAKE_STOP_DIST / 终点距离"
                 )
 
+    # [场景] 车辆停止 / 车辆紧急停止 | 任务：按 v=sqrt(2ad) 到点刹停并锁存保持
     def _control_stop(self, msg: SimCarMsg) -> VehicleControl:
         """车辆停止（2.2）/ 车辆紧急停止（2.4）。
 
@@ -12818,6 +10957,7 @@ class SingleCarController:
                 self._stop_hold, tx, ty, pos.x, pos.y)
         return vc
 
+    # [场景] 车辆跟随 / 车辆紧急停止 | 任务：保持目标中心间距跟车，前车急减速时同步制动
     def _control_follow(self, msg: SimCarMsg) -> VehicleControl:
         """车辆跟随（评分规则 2.3）：保持 5m 间隔，全程 |a| ≤ 5m/s²。
 
@@ -13057,6 +11197,7 @@ class SingleCarController:
         vc.steering = steering_control(pos, yaw, v, msg.trajectory, cfg)
         return vc
 
+    # [场景] 绿灯禁行 | 任务：靠近双黄线/实线时生成回中转向偏置
     def _green_line_bias(self, msg: SimCarMsg, pos: Vector3,
                          yaw: float) -> float:
         """绿灯禁行：车身接近禁压线（含双黄线）时给出远离该线的转向偏置。"""
@@ -13086,6 +11227,7 @@ class SingleCarController:
             * clamp(away_left / norm, -1.0, 1.0),
             -0.20, 0.20)
 
+    # [场景] 车辆停止 / 绿灯禁行 | 任务：红灯或出口阻塞时停在停止线前 0-3m
     def _control_wait_light(self, msg: SimCarMsg) -> VehicleControl:
         """停止线前等待（红灯 / 绿灯禁行）：车头停在 0-3m（目标 2m）。
 
@@ -13173,6 +11315,7 @@ class SingleCarController:
     #   HOLD     速度、加速度为 0 保持 5s
     # 规划阶段对每条候选路径校核曲率、邻车间隙和黄实线余量，取最安全方案。
 
+    # [场景] 泊车总入口 | 任务：识别垂直/异形/平行/斜坡车位并分派到对应流程
     def _control_park(self, msg: SimCarMsg) -> VehicleControl:
         """泊车入口：识别车位类型并分派到对应流程。"""
         if not self._prepare_park_target(msg):
@@ -13208,6 +11351,7 @@ class SingleCarController:
             return self._control_parallel_park(msg)
         return self._control_park_vertical(msg)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：选定车位并计算目标位姿、准备点与倒车方向
     def _prepare_park_target(self, msg: SimCarMsg) -> bool:
         """首次进入 PARK 时选定车位，计算目标位姿、准备点和倒车方向。"""
         if self._park_target is not None:
@@ -13279,6 +11423,7 @@ class SingleCarController:
               f"{'倒车入库' if self._park_reverse_in else '前进入库'}")
         return True
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：解析车位长轴、入口方向与可用倒车空间
     def _park_geometry(self, msg: SimCarMsg, slot):
         """由车位位姿推导：入口方向、目标车头朝向、车道方向和准备点。"""
         pos = ego_pos(msg)
@@ -13658,6 +11803,7 @@ class SingleCarController:
         self._park_line_border, self._park_line_side = \
             self._select_park_border(pos, yaw)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：选择车位附近的禁压线参考边界
     def _select_park_border(self, pos: Vector3, yaw: float):
         """选择本次泊车需要守住的道路中线（黄实线）。
 
@@ -13687,6 +11833,7 @@ class SingleCarController:
         self._store_park_line_seg(best[2], yaw)
         return best[0], -1.0
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：缓存泊车路径附近的实线段
     def _store_park_line_seg(self, match, yaw: float):
         """记录黄实线最近线段，方向统一到与自车航向同向。"""
         pts, i, _t, _side, _byaw = match
@@ -13697,6 +11844,7 @@ class SingleCarController:
             dx, dy = -dx, -dy
         self._park_line_seg = (ax, ay, dx, dy)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：车身边缘过近实线时降速/回正
     def _park_line_guard(self, msg: SimCarMsg, vc: VehicleControl):
         """泊车接近/驶入时守住黄实线：余量不足就把转向拉向安全侧。
 
@@ -13736,6 +11884,7 @@ class SingleCarController:
             vc.brake = max(vc.brake, min(1.0, deficit * 1.2))
 
     @staticmethod
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：估计邻车车头位置，用于准备点对齐
     def _park_neighbor_nose(msg: SimCarMsg, slot, axis):
         """参考相邻车位停放车辆的朝向，返回车头签名 +1/-1/None。
 
@@ -13760,6 +11909,7 @@ class SingleCarController:
             return None
         return 1.0 if votes > 0.0 else -1.0
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：取远端邻车靠车位一侧的边缘
     def _park_far_neighbor_edge(self, msg: SimCarMsg, center, lane_dir,
                                 entry, axis, slot):
         """目标车位前方、同排第一辆停放车的迎车侧边缘（其车头一侧）。
@@ -13800,6 +11950,7 @@ class SingleCarController:
                 best = edge
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：判断车尾是否已越过车位后沿
     def _park_rear_at_stage(self, msg: SimCarMsg, pos: Vector3,
                             yaw: float) -> bool:
         """车尾是否已与车位前方第一辆车的车头（迎车侧边缘）平齐。
@@ -13818,6 +11969,7 @@ class SingleCarController:
                   + (rear_y - self._park_target.y) * lane[1])
         return rear_s >= self._park_stage_edge - 0.30
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：对泊车踏板做幅值/斜率限幅
     def _park_vertical_limit(self, vc: VehicleControl,
                              speed: float) -> VehicleControl:
         """限制垂直泊车的油门/刹车幅值和每帧变化率，避免加速度超标。"""
@@ -13876,6 +12028,7 @@ class SingleCarController:
         vc.brake = brk
         return vc
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：接近→停稳→倒车入库→对齐→保持 5s
     def _control_park_vertical(self, msg: SimCarMsg) -> VehicleControl:
         """垂直/斜列泊车阶段分派。"""
         phase = self._park_phase
@@ -13925,6 +12078,7 @@ class SingleCarController:
             return self._park_vertical_adjust(msg, used)
         return self._park_hold(msg)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：沿车道低速驶到准备点并停稳
     def _park_vertical_approach(self, msg: SimCarMsg,
                                 used: float) -> VehicleControl:
         """沿车道直行到准备点，按制动距离提前减速，停稳后进入 SHIFT。"""
@@ -14009,6 +12163,7 @@ class SingleCarController:
             pos, yaw, speed, staging, lane)
         return self._park_vertical_limit(vc, speed)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：接近段朝准备点转向
     def _park_vertical_approach_steer(self, pos: Vector3, yaw: float,
                                       speed: float, staging: Vector3,
                                       lane) -> float:
@@ -14033,6 +12188,7 @@ class SingleCarController:
         return max(-1.0, min(1.0, steering))
 
     @staticmethod
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：按剩余距离生成接近速度曲线
     def _park_vertical_speed(speed: float,
                              target_v: float) -> tuple[float, float]:
         """垂直泊车低速段的 (throttle, brake)：超速时强制动，避免冲过停止线。"""
@@ -14043,6 +12199,7 @@ class SingleCarController:
             return 0.0, min(1.0, -err * 1.5)
         return 0.0, 0.0
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：低速补进，让车尾与第二辆车前缘对齐
     def _park_vertical_align(self, msg: SimCarMsg,
                              used: float) -> VehicleControl:
         """低速补进：车尾还差一点到第二辆车前缘时，向前微调对齐。"""
@@ -14097,6 +12254,7 @@ class SingleCarController:
             pos, yaw, speed, staging, lane)
         return self._park_vertical_limit(vc, speed)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：停稳后挂 R 挡并等待起步
     def _park_vertical_shift(self, msg: SimCarMsg,
                              used: float) -> VehicleControl:
         """刹停后挂倒挡，并规划倒车曲线。"""
@@ -14171,6 +12329,7 @@ class SingleCarController:
         self._park_best_dist = float("inf")
         return self._park_vertical_reverse(msg, used)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：规划“直线→圆弧→直线”倒车路径
     def _park_vertical_plan(self, msg: SimCarMsg) -> bool:
         """从当前位姿规划倒车曲线，返回是否得到可用路径。
 
@@ -14248,6 +12407,7 @@ class SingleCarController:
                   f"起点=({pos.x:.2f},{pos.y:.2f},{math.degrees(yaw):.1f}°)，低速倒车")
         return True
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：生成车尾参考轨迹点列
     def _park_shift_rear_path(self, pts):
         """把车辆中心路径沿行进方向平移「中心到后轴距离」，得到后轴轨迹。
 
@@ -14267,6 +12427,7 @@ class SingleCarController:
                 out.append((x + dx / m * off, y + dy / m * off))
         return out
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：按最小转弯半径生成圆弧倒车路径
     def _park_vertical_arc_path(self, msg: SimCarMsg, pos: Vector3,
                                 yaw: float, vehicles,
                                 goal: Vector3 | None = None,
@@ -14390,6 +12551,7 @@ class SingleCarController:
                         (s0, abs(delta) * R, sign / R))
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：用 Bézier 曲线生成平滑倒车路径
     def _park_vertical_bezier_path(self, msg: SimCarMsg, pos: Vector3,
                                    yaw: float, vehicles):
         """三次贝塞尔兜底路径（解析圆弧路径不可用时）。"""
@@ -14443,6 +12605,7 @@ class SingleCarController:
                             f"贝塞尔d0={d0:.1f} d3={d3:.1f}", None)
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：评估路径与车位线/邻车的余量
     def _park_vertical_slot_clearance(self, pts, msg: SimCarMsg) -> float:
         """路径上车身四角到目标车位两侧标线的最小余量（m）。
 
@@ -14477,6 +12640,7 @@ class SingleCarController:
                 best = min(best, half_w - abs(lat))
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：收集车位左右邻车障碍物
     def _park_vertical_neighbors(self, msg: SimCarMsg):
         """目标车位同一排的停放车辆（用于间隙校核）。"""
         out = []
@@ -14498,6 +12662,7 @@ class SingleCarController:
             out.append(ob)
         return out
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：计算倒车路径与邻车的最小间隙
     def _park_vertical_path_clearance(self, pts, vehicles,
                                       msg: SimCarMsg) -> float:
         """采样检查整条路径上车身矩形与同排停放车的最小间隙（m）。"""
@@ -14521,6 +12686,7 @@ class SingleCarController:
                 best = min(best, d)
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：计算车身四角到黄实线的余量点
     def _park_vertical_line_clearance_points(self, ref_pos: Vector3,
                                              ref_yaw: float,
                                              points) -> float:
@@ -14564,6 +12730,7 @@ class SingleCarController:
                 best = min(best, sign * side)
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：沿整条路径校核压线余量
     def _park_vertical_path_line_clearance(self, pts, msg: SimCarMsg) -> float:
         """倒车路径上每个车身矩形与黄实线的最小安全间隙（m）。"""
         if self._park_line_border is None and not self._middle_borders:
@@ -14586,6 +12753,7 @@ class SingleCarController:
                 ref_pos, ref_yaw, corners))
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：按位姿估算车身到实线的最小余量
     def _park_vertical_pose_line_clearance(self, msg: SimCarMsg,
                                             pos: Vector3,
                                             yaw: float) -> float:
@@ -14595,6 +12763,7 @@ class SingleCarController:
                                msg.main_vehicle.width * 0.5)
         return self._park_vertical_line_clearance_points(pos, yaw, corners)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：倒车时监控车头与双黄线距离
     def _park_vertical_front_line_clearance(self, msg: SimCarMsg,
                                             pos: Vector3,
                                             yaw: float) -> float:
@@ -14613,6 +12782,7 @@ class SingleCarController:
         ]
         return self._park_vertical_line_clearance_points(pos, yaw, front)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：按位姿估算与障碍物的最小余量
     def _park_vertical_pose_clearance(self, msg: SimCarMsg, pos: Vector3,
                                       yaw: float) -> float:
         """当前位姿与同排停放车的真实矩形间隙（m）。"""
@@ -14629,6 +12799,7 @@ class SingleCarController:
             best = min(best, d)
         return best
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：后轴纯追踪倒车，末端蠕行并防碰撞
     def _park_vertical_reverse(self, msg: SimCarMsg,
                                used: float) -> VehicleControl:
         """沿规划曲线低速倒车，到位后进入 5s 保持。"""
@@ -14924,6 +13095,7 @@ class SingleCarController:
                 vc.brake = 0.0
         return self._park_vertical_limit(vc, speed)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：批量计算多个候选位姿的车位内余量
     def _park_vertical_slot_clearances(self, msg: SimCarMsg,
                                        pos: Vector3, yaw: float):
         """当前车身相对车位白线框的 (侧线余量, 后线余量, 是否在车位附近)。
@@ -14994,6 +13166,7 @@ class SingleCarController:
         rear_clear = min_along + half_l
         return side_clear, rear_clear, any_inside
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：检查位置/航向/压线是否满足入库成功条件
     def _park_vertical_pose_ok(self, msg: SimCarMsg) -> tuple[bool, str]:
         """判断车辆是否已经停进车位且不压车位白线。
 
@@ -15055,6 +13228,7 @@ class SingleCarController:
             return False, f"黄线余量 {line_clear:.2f}m"
         return True, f"d={d:.2f}m hdg={math.degrees(hdg):.1f}°"
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：进入车位内低速揉库精修
     def _park_vertical_begin_adjust(self, msg: SimCarMsg, used: float,
                                     why: str) -> VehicleControl:
         """开始一次揉库：先刹停，下一帧向前拉出后重新倒车。"""
@@ -15072,6 +13246,7 @@ class SingleCarController:
         return self._park_vertical_limit(
             vc, abs(msg.main_vehicle.speed))
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：倒车中车角过近实线时刹停保护
     def _park_vertical_line_guard(self, msg: SimCarMsg,
                                   vc: VehicleControl) -> None:
         """垂直泊车前进/揉库时守住双黄线：余量不足先降速、再制动。"""
@@ -15096,6 +13271,7 @@ class SingleCarController:
             vc.throttle = 0.0
             vc.brake = max(vc.brake, 0.6)
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：小幅前进/倒车修正车位内姿态
     def _park_vertical_adjust(self, msg: SimCarMsg,
                               used: float) -> VehicleControl:
         """揉库：沿车位轴线向前拉出一小段，再由 SHIFT 重新规划倒车。
@@ -15171,6 +13347,7 @@ class SingleCarController:
     # 上保持阶段用刹车 + P 挡，防止溜车。
     # ============================================================
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：挂倒挡并锁存倒车起点时间
     def _park_start_reverse(self, msg: SimCarMsg):
         """从当前位姿规划倒车入库曲线（三次贝塞尔），进入 REVERSE 阶段。
 
@@ -15200,6 +13377,7 @@ class SingleCarController:
         print(f"[park] 开始倒车入库：路径 {self._park_path_len[-1]:.1f}m，"
               f"目标=({p3[0]:.2f},{p3[1]:.2f})")
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：参考邻车停放深度与角度校准入库姿态
     def _park_neighbor_ref(self, msg: SimCarMsg):
         """参考相邻车位里停放车辆的平均深度、平均车头朝向和两车中点。
 
@@ -15280,6 +13458,7 @@ class SingleCarController:
                 lat_range = (lo, hi)
         return depth, head_ref, lateral, lat_range
 
+    # [场景] 斜坡泊车 | 任务：坡道准备点停稳→S 形倒车→大刹车 P 挡保持 5s
     def _control_park_parallel(self, msg: SimCarMsg) -> VehicleControl:
         """平行/斜坡泊车阶段分派。"""
         phase = self._park_phase
@@ -15311,6 +13490,7 @@ class SingleCarController:
             return self._park_parallel_reverse(msg, used)
         return self._park_hold(msg)
 
+    # [场景] 斜坡泊车 | 任务：对坡道踏板做幅值/斜率限幅
     def _park_parallel_limit(self, vc: VehicleControl,
                              speed: float) -> VehicleControl:
         """限制平行泊车的油门/刹车幅值和每帧变化率，避免加速度超标。"""
@@ -15329,6 +13509,7 @@ class SingleCarController:
         vc.brake = brk
         return vc
 
+    # [场景] 斜坡泊车 | 任务：沿坡道低速驶到准备点并停稳
     def _park_parallel_approach(self, msg: SimCarMsg,
                                 used: float) -> VehicleControl:
         """沿车道驶到准备点（车尾与前方车辆车尾平齐），停稳后转倒车。"""
@@ -15382,6 +13563,7 @@ class SingleCarController:
             pos, yaw, speed, staging, lane)
         return self._park_parallel_limit(vc, speed)
 
+    # [场景] 斜坡泊车 | 任务：停稳挂倒挡并锁存倒车起点
     def _park_parallel_shift(self, msg: SimCarMsg,
                              used: float) -> VehicleControl:
         """刹停后挂倒挡，并规划 S 形倒车路径。"""
@@ -15414,6 +13596,7 @@ class SingleCarController:
         self._park_best_dist = float("inf")
         return self._park_parallel_reverse(msg, used)
 
+    # [场景] 斜坡泊车 | 任务：生成斜坡平行车位倒车候选路径
     def _park_parallel_plan(self, msg: SimCarMsg) -> bool:
         """规划「圆弧-直线-反圆弧-直线」S 形倒车路径。
 
@@ -15541,6 +13724,7 @@ class SingleCarController:
         return True
 
     @staticmethod
+    # [场景] 斜坡泊车 | 任务：把后轴路径换算成车身参考轨迹
     def _park_parallel_body_path(rear_pts):
         """由后轴轨迹反推车身中心轨迹。
 
@@ -15561,6 +13745,7 @@ class SingleCarController:
             out.append((x - dx / m * off, y - dy / m * off))
         return out
 
+    # [场景] 斜坡泊车 | 任务：解析生成圆弧-直线-反圆弧-直线 S 形路径
     def _park_parallel_s_path(self, p0: Vector3, h0: float, goal: Vector3,
                               R: float, theta: float, sign: float,
                               hg: float | None = None,
@@ -15640,6 +13825,7 @@ class SingleCarController:
                             tail0[1] + v2[1] * t))
         return pts, L, S4
 
+    # [场景] 斜坡泊车 | 任务：坡道后轴纯追踪倒车，防溜车与碰撞
     def _park_parallel_reverse(self, msg: SimCarMsg,
                                used: float) -> VehicleControl:
         """沿 S 形路径低速倒车入位，到位后进入 5s 保持。"""
@@ -15766,6 +13952,7 @@ class SingleCarController:
     #       倒车速度更低、末段车头与车道平行。
     # ============================================================
 
+    # [场景] 平行车道泊车 | 任务：接近准备点→后轴 S 形倒车入位→保持 5s
     def _control_park_lane(self, msg: SimCarMsg) -> VehicleControl:
         """平行车道泊车专用控制。
 
@@ -15804,6 +13991,7 @@ class SingleCarController:
             return self._park_lane_reverse(msg)
         return self._park_hold(msg)
 
+    # [场景] 平行车道泊车 | 任务：解析平行车位长轴、入口方向与倒车起点
     def _park_lane_geometry(self, msg: SimCarMsg) -> bool:
         """选定空车位，计算目标位姿与准备点（车道上的车位前端外侧）。"""
         pos = ego_pos(msg)
@@ -15894,6 +14082,7 @@ class SingleCarController:
             for ob in near[:10]))
         return True
 
+    # [场景] 平行车道泊车 | 任务：沿车道低速驶到空位前方准备点
     def _park_lane_approach(self, msg: SimCarMsg) -> VehicleControl:
         """沿车道低速驶到准备点，停稳后规划并开始倒车。"""
         pos = ego_pos(msg)
@@ -15929,6 +14118,7 @@ class SingleCarController:
         vc.steering = self._park_steer_toward(pos, yaw, speed, staging)
         return vc
 
+    # [场景] 平行车道泊车 | 任务：生成“起始直段+圆弧+圆弧+入库直段”S 形路径
     def _park_lane_plan(self, msg: SimCarMsg) -> bool:
         """规划「圆弧-直线-反圆弧-直线」S 形倒车路径（后轴）。"""
         pos = ego_pos(msg)
@@ -15993,6 +14183,7 @@ class SingleCarController:
               f"邻车间隙 {clear:.2f}m")
         return True
 
+    # [场景] 平行车道泊车 | 任务：后轴纯追踪倒车入库，保持与车道平行
     def _park_lane_reverse(self, msg: SimCarMsg) -> VehicleControl:
         """沿后轴 S 形路径低速倒车入位，到位后保持 5s。"""
         pos = ego_pos(msg)
@@ -16090,6 +14281,7 @@ class SingleCarController:
             vc.brake = 0.0
         return vc
 
+    # [场景] 垂直车道泊车 / 异形车道泊车 | 任务：朝目标点生成低速转向指令
     def _park_steer_toward(self, pos: Vector3, yaw: float, speed: float,
                            target: Vector3) -> float:
         """前进纯追踪：远处跟车道中心线，近处直接对准目标点。"""
@@ -16115,6 +14307,7 @@ class SingleCarController:
     # 踏板限幅，避免纵向 |a| 超 5m/s²。
     # ============================================================
 
+    # [场景] 垂直车道泊车 | 任务：复位 controller7 泊车流程的前馈/倒车/轨迹状态
     def _reset_park7_state(self):
         """复位 controller7 泊车流程状态（规则 2.21 垂直车道泊车）。"""
         self._park_ff = self.cfg.PARK_SLOPE_FEEDFORWARD
@@ -16140,445 +14333,8 @@ class SingleCarController:
         self._park_gap = float("inf")
         self._steer_gain = self.cfg.PP_STEERING_GAIN
 
-    def _parking_target(self, msg: SimCarMsg):
-        """返回 (泊车目标点, 对应的停车位障碍物或 None)。
-
-        目标点的优先级（决定车最后停在哪）：
-        1. 场景终点 end_point（停车检查点，官方判定点，最权威）；
-        2. 没有检查点时用车位中心：优先空闲车位，没有空闲的用全部车位；
-        3. 都没有 → 推荐轨迹末端。
-        车位障碍物只用来提供朝向/轴线，不再覆盖检查点——否则检查点
-        和车位中心不一致时会「距离终点差两米」。
-        """
-        ep = msg.scene_status.end_point
-        all_slots = [ob for ob in msg.obstacles
-                     if ob.type == ObstacleType.PARKING_SLOT]
-        if ep is not None:
-            if all_slots:
-                # 检查点就在某个车位内/附近 → 以检查点为准
-                near = [s for s in all_slots
-                        if parking_slot_contains(s, ep, margin=2.0)]
-                if near:
-                    slot = min(near, key=lambda s: distance_2d(
-                        parking_slot_center(s), ep))
-                    return ep, slot
-                # 检查点离所有车位都很远（可能只是停止线/路线终点）→ 用车位中心
-                slots = available_parking_slots(msg) or all_slots
-                slot = min(slots, key=lambda s: distance_2d(
-                    parking_slot_center(s), ep))
-                return parking_slot_center(slot), slot
-            return ep, None
-        free_slots = available_parking_slots(msg)
-        slots = free_slots or all_slots
-        if slots:
-            pos = ego_pos(msg)
-            slot = min(slots, key=lambda s: distance_2d(
-                parking_slot_center(s), pos))
-            return parking_slot_center(slot), slot
-        if msg.trajectory:
-            return msg.trajectory[-1], None
-        return None, None
-
-    def _park7_target(self, msg: SimCarMsg):
-        """最终泊车目标点（含车身中心补偿）+ 车位。
-
-        GNSS 位姿不一定在车身几何中心（常见于后轴）。如果直接把「位姿」
-        停到检查点，车身会整体偏前。把目标沿车位轴线后退
-        PARK_BODY_OFFSET，让车身几何中心落在检查点上。
-        车位轴线取与当前车头同向的方向，避免补偿方向反掉。
-        """
-        raw, slot = self._parking_target(msg)
-        if raw is None:
-            return None, slot
-        offset = max(0.0, self.cfg.PARK_BODY_OFFSET)
-        if offset <= 0.0:
-            return raw, slot
-        yaw = ego_yaw_rad(msg)
-        if slot is not None:
-            axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-            if abs(norm_angle(axis - yaw)) > math.pi / 2:
-                axis = norm_angle(axis + math.pi)
-            # 车头还没和车位长轴大致对齐（例如垂直车位还在车道里横向
-            # 接近）时，补偿方向不稳定，先不做车身补偿。
-            if abs(norm_angle(axis - yaw)) > 1.2:
-                return raw, slot
-        else:
-            axis = yaw
-        return Vector3(raw.x - math.cos(axis) * offset,
-                       raw.y - math.sin(axis) * offset,
-                       raw.z), slot
-
-    def _park_path_index(self, traj: list[Vector3], pos: Vector3) -> int:
-        """轨迹进度的单调索引。
-
-        倒车入库的推荐轨迹在库口会「掉头」，全局最近点可能在掉头前的
-        分支和掉头后的分支之间跳变，导致方向盘来回打。这里只在当前进度
-        附近找最近点，进度只前进不倒退。
-        """
-        if not traj:
-            return 0
-        if (self._park_traj_idx is None
-                or self._park_traj_idx >= len(traj)
-                or distance_2d(traj[self._park_traj_idx], pos) > 8.0):
-            self._park_traj_idx = closest_point_index(traj, pos)
-            return self._park_traj_idx
-        start = max(0, self._park_traj_idx - 8)
-        end = min(len(traj), self._park_traj_idx + 45)
-        best, best_d = self._park_traj_idx, float("inf")
-        for i in range(start, end):
-            d = distance_2d(traj[i], pos)
-            if d < best_d:
-                best, best_d = i, d
-        self._park_traj_idx = best
-        return best
-
-    def _park_path_reverse(self, traj: list[Vector3], idx: int,
-                           pos: Vector3, yaw: float) -> bool:
-        """前瞻点落在车后方 → 这一段应该倒车（平行车位入库段）。
-
-        用「沿轨迹弧长向前看点」而不是局部切向：库口掉头处前后两个
-        轨迹分支可能重合，切向会退化成零；前瞻点越过掉头点后自然
-        落到车后方，判断更稳。
-        """
-        pt = trajectory_lookahead_point(traj, idx,
-                                        self.cfg.PARK_PATH_LOOKAHEAD)
-        dx, dy = pt.x - pos.x, pt.y - pos.y
-        d = math.hypot(dx, dy)
-        if d < 1e-6:
-            return False
-        return (dx * math.cos(yaw) + dy * math.sin(yaw)) / d < -0.3
-
-    def _park_traj_steer(self, msg: SimCarMsg, traj: list[Vector3],
-                         idx: int, reverse: bool,
-                         lookahead: float | None = None) -> float:
-        """沿推荐轨迹的泊车纯追踪（支持倒车）。
-
-        倒车时以「车头反方向」作为运动方向，纯追踪曲率的符号也要反过来：
-        前进 steering = G·2·sin(-e)/d，倒车 steering = G·2·sin(e)/d。
-        """
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        pt = trajectory_lookahead_point(
-            traj, idx,
-            self._park_lookahead(msg.main_vehicle.speed)
-            if lookahead is None else lookahead)
-        dx, dy = pt.x - pos.x, pt.y - pos.y
-        dist = math.hypot(dx, dy)
-        if dist < 1e-3:
-            return 0.0
-        alpha = math.atan2(dy, dx)
-        if reverse:
-            err = norm_angle(alpha - norm_angle(yaw + math.pi))
-            steer = self._steer_gain * 2.0 * math.sin(err) / dist
-        else:
-            err = norm_angle(alpha - yaw)
-            steer = self._steer_gain * 2.0 * math.sin(-err) / dist
-        # 横向偏差反馈：低速泊车时在线增益标定不参与（_update_steer_gain
-        # 要求 v≥5），纯追踪可能系统性切内/外抛；用 CTE 直接补一点转向
-        # 把车压在轨迹上，减少压线、提高入位精度。
-        if len(traj) >= 2:
-            cte, _ = cross_track_error(traj, pos)
-            corr = max(-self.cfg.PARK_CTE_MAX,
-                       min(self.cfg.PARK_CTE_MAX,
-                           self.cfg.PARK_CTE_GAIN * cte))
-            steer += -corr if reverse else corr
-        return max(-1.0, min(1.0, steer))
-
-    def _park_should_reverse(self, msg: SimCarMsg, target: Vector3, slot,
-                             current_reverse: bool) -> bool:
-        """最后一段（轨迹走完/接近目标）该前进还是倒车。
-
-        目标在车前 → 前进；在车后 → 倒车；目标在侧方时，若车位与车头
-        平行（平行/斜坡车位），按倒车入库处理。
-        """
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        dx, dy = target.x - pos.x, target.y - pos.y
-        dist = math.hypot(dx, dy)
-        if dist < 1e-3:
-            return current_reverse
-        cos_dir = (dx * math.cos(yaw) + dy * math.sin(yaw)) / dist
-        if cos_dir > 0.3:
-            return False
-        if cos_dir < -0.2:
-            return True
-        if slot is not None:
-            axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-            if abs(norm_angle(axis - yaw)) > math.pi / 2:
-                axis = norm_angle(axis + math.pi)
-            if abs(norm_angle(axis - yaw)) < 0.6:
-                return True     # 车位与车头平行 → 平行泊车/倒车入库
-            # 垂直车位：车位轴线与车头接近垂直，目标在车侧方时必须
-            # 倒车入库。前进 90° 进垂直车位会扫到邻车/双黄线，而且
-            # 车道宽度通常不够一次转进去。
-            if abs(norm_angle(axis - yaw)) > 0.9:
-                return True
-        return current_reverse
-
-    def _park_steer_to_point(self, msg: SimCarMsg, target: Vector3,
-                             slot, reverse: bool) -> float:
-        """朝车位中心低速趋近的转向（支持倒车）。
-
-        最后 PARK_ALIGN_DIST 米内「对齐车位轴线 + 修正横向偏差」；再远
-        就朝目标点做纯追踪。倒车时转向对航向的作用与前进相反，符号要翻。
-        """
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        dist = distance_2d(pos, target)
-        if dist < 1e-3:
-            return 0.0
-        if slot is not None and dist < self.cfg.PARK_ALIGN_DIST:
-            axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-            # 车位轴线是双向的：取与当前车头夹角更小的那个方向
-            if abs(norm_angle(axis - yaw)) > math.pi / 2:
-                axis = norm_angle(axis + math.pi)
-            # 相对车位中心线的横向偏差（左正右负）
-            ex = pos.x - target.x
-            ey = pos.y - target.y
-            lat = (-ex * math.sin(axis) + ey * math.cos(axis))
-            # 横向偏差还大（例如车停在车位旁边）：先纯追踪把车带进车位，
-            # 不能只对齐车轴——那样车会沿着车位旁边直直开走。
-            if abs(lat) <= self.cfg.PARK_ALIGN_LAT:
-                correction = max(-0.6, min(0.6,
-                                          self.cfg.PARK_LAT_GAIN * lat))
-                err = norm_angle(
-                    (norm_angle(axis + correction) if reverse
-                     else norm_angle(axis - correction)) - yaw)
-                # 前进 steering = -K·err；倒车转向对航向的作用相反，取 +K·err
-                sign = 1.0 if reverse else -1.0
-                return max(-1.0, min(1.0,
-                                     sign * self.cfg.P7_PARK_STEER_GAIN * err))
-        dx, dy = target.x - pos.x, target.y - pos.y
-        look = max(min(dist, self._park_lookahead(msg.main_vehicle.speed)),
-                   1e-3)
-        alpha = math.atan2(dy, dx)
-        if reverse:
-            err = norm_angle(alpha - norm_angle(yaw + math.pi))
-            steer = self._steer_gain * 2.0 * math.sin(err) / look
-        else:
-            err = norm_angle(alpha - yaw)
-            steer = self._steer_gain * 2.0 * math.sin(-err) / look
-        return max(-1.0, min(1.0, steer))
-
-    def _park_reverse_path(self, msg: SimCarMsg, target: Vector3,
-                           slot) -> list[Vector3]:
-        """通用倒车入库路径（平行车位等）：倒车 Bezier + 车位轴线直线段。
-
-        起点在车道上，运动方向 = -车道切向（倒车）；终点在车位中心，
-        运动方向 = 车位长轴（车尾朝库内）。
-        """
-        pos = ego_pos(msg)
-        dist = distance_2d(pos, target)
-        slot_key = getattr(slot, "id", None)
-        if (self._park_reverse_path_pts is not None
-                and self._park_reverse_path_slot == slot_key):
-            idx = closest_point_index(self._park_reverse_path_pts, pos)
-            if distance_2d(self._park_reverse_path_pts[idx], pos) <= 1.5:
-                return self._park_reverse_path_pts
-        if dist < 1e-3:
-            return [pos, target]
-        yaw = ego_yaw_rad(msg)
-        hx, hy = math.cos(yaw), math.sin(yaw)
-        axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-        ux, uy = math.cos(axis), math.sin(axis)
-        if ((pos.x - target.x) * ux
-                + (pos.y - target.y) * uy) > 0.0:
-            ux, uy = -ux, -uy
-        straight_len = min(5.0, max(3.0, 0.35 * dist))
-        bez_end = Vector3(target.x - ux * straight_len,
-                          target.y - uy * straight_len, 0.0)
-        d1 = max(3.0, min(0.60 * dist, 12.0))
-        d2 = max(2.5, min(0.45 * (dist - straight_len), 8.0))
-        p0 = pos
-        # 倒车起步：运动方向与车头相反
-        p1 = Vector3(pos.x - hx * d1, pos.y - hy * d1, 0.0)
-        p2 = Vector3(bez_end.x - ux * d2, bez_end.y - uy * d2, 0.0)
-        pts: list[Vector3] = []
-        n = 24
-        for i in range(n + 1):
-            t = i / n
-            mt = 1.0 - t
-            x = (mt ** 3 * p0.x + 3 * mt * mt * t * p1.x
-                 + 3 * mt * t * t * p2.x + t ** 3 * bez_end.x)
-            y = (mt ** 3 * p0.y + 3 * mt * mt * t * p1.y
-                 + 3 * mt * t * t * p2.y + t ** 3 * bez_end.y)
-            pts.append(Vector3(x, y, 0.0))
-        # 末端沿车位轴线倒车直线入位
-        steps = max(int(straight_len / 0.4), 1)
-        for k in range(1, steps + 1):
-            t = k / steps
-            pts.append(Vector3(bez_end.x + ux * straight_len * t,
-                               bez_end.y + uy * straight_len * t, 0.0))
-        self._park_reverse_path_pts = pts
-        self._park_reverse_path_slot = slot_key
-        return pts
-
-    def _park_slot_frame(self, msg: SimCarMsg, slot):
-        """车位坐标系下的自车位姿。
-
-        返回 (ux, uy, nx, ny, along, lat)：
-        u 为车位长轴方向（取与车头同向），n 为指向自车一侧的法向；
-        along/lat 是自车相对车位中心的纵/横向距离。
-        """
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-        if abs(norm_angle(axis - yaw)) > math.pi / 2:
-            axis = norm_angle(axis + math.pi)
-        ux, uy = math.cos(axis), math.sin(axis)
-        nx, ny = -uy, ux
-        ex = pos.x - slot.pos_x
-        ey = pos.y - slot.pos_y
-        along = ex * ux + ey * uy
-        lat = ex * nx + ey * ny
-        if lat < 0.0:           # 统一成「自车在 +n 一侧」
-            nx, ny = -nx, -ny
-            lat = -lat
-        return ux, uy, nx, ny, along, lat
-
-    def _park_passed_slot(self, msg: SimCarMsg, slot) -> bool:
-        """自车是否已经开过车位（车尾过了车位前端），可以开始倒车入库。"""
-        _, _, _, _, along, lat = self._park_slot_frame(msg, slot)
-        length = float(getattr(slot, "length", None) or 6.0)
-        width = float(getattr(slot, "width", None) or 2.5)
-        ego_len = float(getattr(msg.main_vehicle, "length", None) or 4.5)
-        ego_w = float(getattr(msg.main_vehicle, "width", None) or 1.8)
-        if abs(along) <= length / 2.0 and lat <= width / 2.0 + ego_w / 2.0:
-            return True     # 已经在车位里
-        return along >= length / 2.0 + ego_len / 2.0 - 0.5
-
-    def _park_start_point(self, msg: SimCarMsg, slot) -> Vector3:
-        """倒车入库的起步点：车尾越过车位前端、车身留在车道一侧。"""
-        ux, uy, nx, ny, _, lat = self._park_slot_frame(msg, slot)
-        length = float(getattr(slot, "length", None) or 6.0)
-        width = float(getattr(slot, "width", None) or 2.5)
-        ego_len = float(getattr(msg.main_vehicle, "length", None) or 4.5)
-        ego_w = float(getattr(msg.main_vehicle, "width", None) or 1.8)
-        # 横向保持在车道一侧，但不要远离车位，给倒车弧留出空间
-        lat_target = min(lat, width / 2.0 + 0.5 + ego_w / 2.0)
-        along_target = length / 2.0 + ego_len / 2.0 + 0.8
-        return Vector3(slot.pos_x + ux * along_target + nx * lat_target,
-                       slot.pos_y + uy * along_target + ny * lat_target,
-                       0.0)
-
-    def _park_obstacle_gap(self, msg: SimCarMsg, pos: Vector3,
-                           yaw: float) -> float:
-        """自车到最近车辆/障碍物的车身矩形间距（m）。
-
-        >0 表示分离距离，<0 表示已经重叠。泊车全程用它做接近保护：
-        碰撞按 5*v 扣分，宁可慢也不要蹭上。
-        """
-        ego_len = float(getattr(msg.main_vehicle, "length", None) or 4.5)
-        ego_w = float(getattr(msg.main_vehicle, "width", None) or 1.8)
-        # GNSS 位姿→车身几何中心
-        off = max(0.0, self.cfg.PARK_BODY_OFFSET)
-        body = Vector3(pos.x + math.cos(yaw) * off,
-                       pos.y + math.sin(yaw) * off, 0.0)
-        best = float("inf")
-        for ob in msg.obstacles:
-            if ob.id == msg.main_vehicle.id or ob.type not in PARK_VEHICLE_TYPES:
-                continue
-            ob_pos = Vector3(ob.pos_x, ob.pos_y, 0.0)
-            if distance_2d(ob_pos, body) > 12.0:
-                continue
-            gap = obb_gap(
-                body, yaw, ego_len, ego_w,
-                ob_pos, -math.radians(getattr(ob, "ori_z", 0.0) or 0.0),
-                float(getattr(ob, "length", None) or 4.5),
-                float(getattr(ob, "width", None) or 1.8),
-            )
-            if gap < best:
-                best = gap
-        return best
-
-    def _park_lookahead(self, speed: float) -> float:
-        """泊车前瞻：低速时用更小的前瞻贴紧轨迹，避免急弯切角压线。"""
-        return max(self.cfg.PARK_LOOKAHEAD_MIN,
-                   min(self.cfg.PARK_PATH_LOOKAHEAD,
-                       self.cfg.PARK_LOOKAHEAD_K * abs(speed)
-                       + self.cfg.PARK_LOOKAHEAD_BIAS))
-
-    def _park_pedals(self, throttle: float, brake: float):
-        """泊车踏板限幅 + 每帧斜率限制，避免加速度尖峰超过 5m/s²。
-
-        刹车按 PARK_BRAKE_CAP、油门按 PARK_THROTTLE_CAP 收口；踏板每帧
-        最多变化 PARK_PEDAL_SLEW，防止一脚下去测出大加速度。
-        """
-        throttle = min(max(throttle, 0.0), self.cfg.PARK_THROTTLE_CAP)
-        brake = min(max(brake, 0.0), self.cfg.PARK_BRAKE_CAP)
-        slew = self.cfg.PARK_PEDAL_SLEW
-        throttle = max(self._park_last_throttle - slew,
-                       min(self._park_last_throttle + slew, throttle))
-        brake = max(self._park_last_brake - slew,
-                    min(self._park_last_brake + slew, brake))
-        self._park_last_throttle, self._park_last_brake = throttle, brake
-        return throttle, brake
-
-    def _park_hold_ok(self, msg: SimCarMsg, slot) -> tuple[bool, str]:
-        """到达目标点后，是否满足“真正入库”的几何条件。
-
-        位置到了但航向差很多、车角还在车位外时不能直接驻车，
-        否则会出现日志里「1 个角入位、航向差 26°」也报成功的情况。
-        """
-        cfg = self.cfg
-        if slot is None:
-            return True, "no_slot"
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        ego_len = float(getattr(msg.main_vehicle, "length", None) or 4.5)
-        ego_w = float(getattr(msg.main_vehicle, "width", None) or 1.8)
-        body = Vector3(pos.x + math.cos(yaw) * cfg.PARK_BODY_OFFSET,
-                       pos.y + math.sin(yaw) * cfg.PARK_BODY_OFFSET, 0.0)
-        axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-        h_err = min(abs(norm_angle(yaw - axis)),
-                    abs(norm_angle(yaw - axis - math.pi)))
-        ux, uy = math.cos(axis), math.sin(axis)
-        nx, ny = -uy, ux
-        half_l = float(getattr(slot, "length", 5.5) or 5.5) / 2.0
-        half_w = float(getattr(slot, "width", 2.5) or 2.5) / 2.0
-        n_in = 0
-        max_over = -1e9
-        cy, sy = math.cos(yaw), math.sin(yaw)
-        for along in (ego_len / 2.0, -ego_len / 2.0):
-            for lat in (ego_w / 2.0, -ego_w / 2.0):
-                cx = body.x + along * cy - lat * sy
-                cyy = body.y + along * sy + lat * cy
-                dx, dy = cx - slot.pos_x, cyy - slot.pos_y
-                s = abs(dx * ux + dy * uy) - half_l
-                e = abs(dx * nx + dy * ny) - half_w
-                over = max(s, e)
-                max_over = max(max_over, over)
-                if over <= 0.0:
-                    n_in += 1
-        ok = (h_err <= math.radians(cfg.PARK_ALIGN_OK_DEG)
-              and n_in >= cfg.PARK_ALIGN_MIN_CORNERS
-              and max_over <= cfg.PARK_ALIGN_MAX_OVER)
-        return ok, (f"h={math.degrees(h_err):.1f}deg n_in={n_in} "
-                    f"over={max_over:.2f}m")
-
-    def _park_front_obstacle(self, msg: SimCarMsg, pos: Vector3, yaw: float):
-        """本车道正前方最近的车辆 (obstacle, 沿路距离)。"""
-        fx, fy = math.cos(yaw), math.sin(yaw)
-        body = Vector3(pos.x + fx * self.cfg.PARK_BODY_OFFSET,
-                       pos.y + fy * self.cfg.PARK_BODY_OFFSET, 0.0)
-        best = None
-        best_d = float("inf")
-        for ob in msg.obstacles:
-            if (ob.id == msg.main_vehicle.id
-                    or ob.type not in PARK_VEHICLE_TYPES):
-                continue
-            rx, ry = ob.pos_x - body.x, ob.pos_y - body.y
-            fwd = rx * fx + ry * fy
-            lat = abs(-rx * fy + ry * fx)
-            if not (1.0 <= fwd <= 20.0):
-                continue
-            if lat > 2.5:          # 只认本车道附近，避免把邻道车当障碍
-                continue
-            if fwd < best_d:
-                best_d, best = fwd, ob
-        return best, best_d
-
     @staticmethod
+    # [泊车] 几何工具 | 任务：把边界线类型映射为整数编码
     def _cx_border_type(border) -> int:
         """兼容 BorderInfo.type(LineType) 与测试桩的 borderType。
 
@@ -16593,762 +14349,10 @@ class SingleCarController:
             return 0
         return int(getattr(value, "value", value))
 
-    def _park_pass_lane_point(self, pos: Vector3,
-                              yaw: float, side: float, ob):
-        """绕行可借用的最外侧车道中心点与宽度。
 
-        规则：可以压虚线借道，但不能压实线/中线/道路边线。
-        因此从当前车道开始，只要相邻边界是 DASH_LINE(虚线) 就继续往
-        该侧借一条车道；遇到第一条非虚线边界立即停下，绕行点限制在
-        最后这条车道宽度以内。
-        """
-        base = self._nearest_lane5(pos, yaw)
-        if base is None:
-            return None
-        lane_obj, pts, _ = base
-        bidx = closest_point_index(pts, pos)
-        bx, by = self._path_tangent5(pts, bidx)
-        lane_attr = "left_lane_id" if side > 0 else "right_lane_id"
-        border_attr = "left_border" if side > 0 else "right_border"
-        cur_lane, cur_pts = lane_obj, pts
-        for _ in range(6):
-            btype = self._cx_border_type(
-                getattr(cur_lane, border_attr, None))
-            if btype != LineType.DASH_LINE.value:
-                break       # 实线/中线/边线：不能再往该侧借道
-            lid = getattr(cur_lane, lane_attr, "") or ""
-            item = self._lane_by_id.get(lid)
-            if item is None:
-                break
-            lane2, pts2, _ = item
-            width2 = float(getattr(lane2, "width", None) or 0.0)
-            if width2 < 2.5:
-                break
-            oidx = closest_point_index(
-                pts2, Vector3(ob.pos_x, ob.pos_y, 0.0))
-            tx, ty = self._path_tangent5(pts2, oidx)
-            if tx * bx + ty * by < 0.5:     # 对向车道不要
-                break
-            cur_lane, cur_pts = lane2, pts2
-        width = float(getattr(cur_lane, "width", None) or 0.0)
-        if width < 2.5:
-            return None
-        oidx = closest_point_index(
-            cur_pts, Vector3(ob.pos_x, ob.pos_y, 0.0))
-        p = cur_pts[oidx]
-        print(f"[PARK] 可借道车道: 中心=({p.x:.1f},{p.y:.1f}) "
-              f"宽={width:.1f}m 边界类型={btype}"
-              f"（6=虚线可继续借，1/2/3=实线/边线不可越）")
-        return p, width
+# ---------- 入位并保持 5s（规则 2.21/2.22/2.23/2.24 共用收尾） ----------
 
-    def _park_build_avoid_path(self, msg: SimCarMsg,
-                               slot, ob) -> list[Vector3] | None:
-        """轨迹末端到车位之间被第一辆车挡住时，先借旁边车道绕过去。"""
-        if slot is None or ob is None:
-            return None
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        fx, fy = math.cos(yaw), math.sin(yaw)
-        lx, ly = -fy, fx
-        ego_w = float(getattr(msg.main_vehicle, "width", None) or 1.8)
-        ob_w = float(getattr(ob, "width", None) or 1.8)
-        ob_len = float(getattr(ob, "length", None) or 4.5)
-        rx, ry = ob.pos_x - pos.x, ob.pos_y - pos.y
-        lat_ob = rx * lx + ry * ly
-        side = -1.0 if lat_ob > 0.0 else 1.0   # 障碍在左→向右绕
-        # 障碍物可能是斜着停的：它在“绕行方向”上的横向占用不是半个
-        # 车宽，而是车身长轴/短轴在绕行法向上的投影之和。
-        ob_yaw = -math.radians(getattr(ob, "ori_z", 0.0) or 0.0)
-        oux, ouy = math.cos(ob_yaw), math.sin(ob_yaw)
-        onx, ony = -ouy, oux
-        half_lat = (abs(oux * lx + ouy * ly) * ob_len / 2.0
-                    + abs(onx * lx + ony * ly) * ob_w / 2.0)
-        clear = ego_w / 2.0 + half_lat + 0.5
-        ax = ob.pos_x + lx * side * clear
-        ay = ob.pos_y + ly * side * clear
-        # 绕行必须发生在“马路上的相邻车道”内，不能越过道路边线：
-        # 把绕行点夹到相邻车道宽度以内（留半个车宽 + 0.3m 余量）。
-        pass_lane = self._park_pass_lane_point(pos, yaw, side, ob)
-        if pass_lane is not None:
-            lp, lw = pass_lane
-            max_off = max(0.2, lw / 2.0 - ego_w / 2.0 - 0.3)
-            off = (ax - lp.x) * lx + (ay - lp.y) * ly
-            off = max(-max_off, min(max_off, off))
-            ax = lp.x + lx * off
-            ay = lp.y + ly * off
-            print(f"[PARK] 借道: 相邻车道中心=({lp.x:.1f},{lp.y:.1f}) "
-                  f"宽={lw:.1f}m 绕行点=({ax:.1f},{ay:.1f})")
-        # 车位开口（朝车道一侧）
-        axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-        ux, uy = math.cos(axis), math.sin(axis)
-        nx, ny = -uy, ux
-        if ((pos.x - slot.pos_x) * nx
-                + (pos.y - slot.pos_y) * ny) < 0.0:
-            nx, ny = -nx, -ny
-        half_w = float(getattr(slot, "width", 2.5) or 2.5) / 2.0
-        ox = slot.pos_x + nx * (half_w + 0.4)
-        oy = slot.pos_y + ny * (half_w + 0.4)
-        # 开口在障碍之后才可能先绕过去再转入
-        ahead_open = ((ox - ob.pos_x) * fx + (oy - ob.pos_y) * fy) > 0.0
-        if not ahead_open:
-            return None
-        mid_y = pos.y + (ay - pos.y) * 0.5
-        # 先沿左侧车道开过车位开口，到车尾侧后方的倒车准备点，
-        # 再挂 R 档倒进车位（用户要求：先左转到左边道路，再倒车入库）。
-        stage_dist = 4.0
-        stx = ax + fx * stage_dist
-        sty = oy + fy * stage_dist
-        pts = [pos,
-               Vector3(ax, mid_y, 0.0),
-               Vector3(ax, ay, 0.0),
-               Vector3(ax, oy, 0.0),
-               Vector3(stx, sty, 0.0)]
-        print(f"[PARK] 绕行第一辆车 id={ob.id} "
-              f"pos=({ob.pos_x:.1f},{ob.pos_y:.1f}) 侧向 {side:+.0f} "
-              f"clear={clear:.1f}m 开口=({ox:.1f},{oy:.1f}) "
-              f"倒车准备点=({stx:.1f},{sty:.1f})")
-        return pts
-
-    def _control_park7(self, msg: SimCarMsg) -> VehicleControl:
-        """泊车（含斜坡泊车/平行车位倒车入库）：低速入位，停稳保持。
-
-        评分只有压线 -20 和碰撞 5*v，策略是「慢、准、稳」：
-        - 推荐轨迹带倒车段时按轨迹切向自动挂 R 档倒车，前进/倒车用
-          各自的纯追踪符号；轨迹走完或接近目标后按目标方位决定方向
-          （平行车位在侧方 → 倒车入库），方向切换前先刹停再换挡；
-        - 距离目标越近越慢，但保留最小蠕动速度，避免停在到点前不动；
-        - 横向偏差大时不强行「对齐车轴」，而是纯追踪朝车位中心打方向，
-          让车真正倒进车位，靠近后再对齐；
-        - 坡道用自适应油门前馈 + 卡住检测；倒车方向有障碍物就刹停；
-        - 到点后 DRIVE + 满刹车保持（P 档在部分仿真里没有制动力）。
-        """
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = abs(msg.main_vehicle.speed)   # 倒车时车速可能为负，取幅值
-        self._update_longitudinal_state(msg)
-        # 黄线防护需要知道自车在哪一侧；车位还没识别出来时也先选一次，
-        # 否则前进贴线时 `_park_line_guard` 会因为 border=None 而不打方向。
-        if self._park_line_border is None:
-            self._park_line_border, self._park_line_side = \
-                self._select_park_border(pos, yaw)
-        # 揉库拉出模式：先向前驶出车位一小段，再回到正常倒车流程。
-        if self._park_mode == "adjust_pull":
-            return self._park7_adjust_pull(msg)
-        self._park_max_pos_accel = max(
-            self._park_max_pos_accel, self._accel_f
-        )
-        self._record_line_margin(msg, pos)
-        target, slot = self._park7_target(msg)
-        traj = msg.trajectory
-
-        if target is not None:
-            d_target = distance_2d(pos, target)
-        elif traj:
-            d_target = distance_2d(pos, traj[-1])
-        else:
-            d_target = 0.0
-
-        # 车位类型只在「刚识别到该车位」时判一次并锁存：平行/斜坡车位
-        # 长轴与车头平行 → 「先开过车位再倒车」；垂直车位 → 转向驶入。
-        if slot is not None:
-            slot_key = getattr(slot, "id", None)
-            if slot_key != self._park_slot_id:
-                self._park_slot_id = slot_key
-                slot_axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-                # 车位轴线是双向的：与车头夹角小于 0.5rad 视为平行车位。
-                ang = min(abs(norm_angle(slot_axis - yaw)),
-                          abs(norm_angle(slot_axis + math.pi - yaw)))
-                self._park_parallel_slot = ang < 0.5
-                self._park_reverse_latched = False
-                self._park_traj_hint_done = False
-                self._park_align_wait_since = None
-                self._park_avoid_path = None
-                self._park_avoid_slot = None
-                self._park_avoid_done = False
-                self._park_reverse_entry = False
-                # 记录本次泊车要避让的中线/双黄线，供转向与限速防护使用。
-                self._park_line_border, self._park_line_side = \
-                    self._select_park_border(pos, yaw)
-        parallel_slot = bool(self._park_parallel_slot)
-        # 推荐轨迹已经直接进到车位（通常是平台给的倒车入库路径）时，
-        # 优先沿推荐轨迹倒车入库；只有轨迹不到车位时才用自规划路径。
-        traj_reaches = False
-        traj_end_dist = None
-        if target is not None and msg.trajectory:
-            traj_end_dist = distance_2d(msg.trajectory[-1], target)
-            traj_reaches = traj_end_dist <= 4.0
-        if not self._park_traj_hint_done:
-            self._park_traj_hint_done = True
-            t_end = msg.trajectory[-1] if msg.trajectory else None
-            tgt = (f"({target.x:.1f},{target.y:.1f})"
-                   if target is not None else "None")
-            s_info = ""
-            if slot is not None:
-                s_info = (f" 车位=({slot.pos_x:.1f},{slot.pos_y:.1f})"
-                          f" ori={getattr(slot, 'ori_z', 0.0):+.1f}deg")
-            end_info = (f"({t_end.x:.1f},{t_end.y:.1f})"
-                        if t_end is not None else "None")
-            print(f"[PARK] 轨迹末端={end_info} 目标={tgt}{s_info}")
-            if slot is not None:
-                lane = self._nearest_lane5(
-                    Vector3(slot.pos_x, slot.pos_y, 0.0), None)
-                if lane is not None:
-                    lane_obj, lane_pts, _ = lane
-                    li = closest_point_index(lane_pts, Vector3(
-                        slot.pos_x, slot.pos_y, 0.0))
-                    lp = lane_pts[li]
-                    print(f"[PARK] 车位处车道中心=({lp.x:.1f},{lp.y:.1f}) "
-                          f"宽={getattr(lane_obj, 'width', 0.0):.1f}m")
-            if traj_reaches:
-                print(f"[PARK] 推荐轨迹进入车位（末端距目标 "
-                      f"{traj_end_dist:.1f}m），按轨迹倒车入库")
-            elif traj_end_dist is not None:
-                print(f"[PARK] 推荐轨迹末端距车位 {traj_end_dist:.1f}m，"
-                      f"先沿轨迹行驶，末端点对点入位")
-        # 路径以平台推荐轨迹为准：不再用自规划的前进/倒车曲线覆盖，
-        # 避免车辆斜插到道路边沿、走错路径。轨迹走完后才切换到
-        # 车位中心点对点对齐。
-
-        # 调试信息：车头与车位长轴的夹角、车身到最近障碍物的间距
-        if slot is not None:
-            slot_axis_now = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-            if abs(norm_angle(slot_axis_now - yaw)) > math.pi / 2:
-                slot_axis_now = norm_angle(slot_axis_now + math.pi)
-            self._park_heading_err = norm_angle(slot_axis_now - yaw)
-        else:
-            self._park_heading_err = 0.0
-        self._park_gap = self._park_obstacle_gap(msg, pos, yaw)
-        # ---- 评分遥测（沿用目标文件的 _park_* 字段供自检/日志） ----
-        self._last_end_distance = d_target
-        self._park_min_clearance = min(self._park_min_clearance, self._park_gap)
-        min_clear, min_ob = self._parking_clearance(msg, pos, yaw)
-        self._park_min_clearance = min(self._park_min_clearance, min_clear)
-        self._park_min_obstacle = min(self._park_min_obstacle, min_ob)
-        line_clear = self._park_vertical_pose_line_clearance(msg, pos, yaw)
-        # 双黄线是有宽度的，按中心线算 0.04m 时机身已经压在漆面上。
-        # 提前到 0.30m 就开始向安全侧修正，保证车身任何一角都不碰线。
-        # 注意：不能靠“断油+制动”来防压线——车停住后方向就回不来了；
-        # 下面按余量分级限速，但始终保留低速用于打方向脱离。
-        line_warn = max(0.20, self.cfg.PARK_VERTICAL_LINE_CLEAR)
-        self._park_min_left_clearance = min(
-            self._park_min_left_clearance, line_clear,
-        )
-        if traj:
-            self._park_path = list(traj)
-        if self._park_gap < 0.8:
-            now_near = msg.scene_status.used_time
-            if (self._park_near_log_t is None
-                    or now_near - self._park_near_log_t >= 1.0):
-                self._park_near_log_t = now_near
-                body = Vector3(
-                    pos.x + math.cos(yaw) * self.cfg.PARK_BODY_OFFSET,
-                    pos.y + math.sin(yaw) * self.cfg.PARK_BODY_OFFSET, 0.0)
-                near = None
-                best = float("inf")
-                for ob in msg.obstacles:
-                    if (ob.id == msg.main_vehicle.id
-                            or ob.type not in PARK_VEHICLE_TYPES):
-                        continue
-                    d = distance_2d(Vector3(ob.pos_x, ob.pos_y, 0.0), body)
-                    if d < best:
-                        best, near = d, ob
-                if near is not None:
-                    print(f"[PARK] 近障碍 id={near.id} type={near.type} "
-                          f"pos=({near.pos_x:.1f},{near.pos_y:.1f}) "
-                          f"dist={best:.1f}m gap={self._park_gap:.2f}m")
-        else:
-            self._park_near_log_t = None
-
-        # 1) 到达目标点：刹停并持续踩刹车。
-        #    不用 P 档保持：部分仿真里 P 档不提供制动力，15° 坡上会溜车，
-        #    反而把车带离停车点；DRIVE + 满刹车是确定能刹住的。
-        #    还在低速移动时刹车行程限幅，避免减速度超过 5m/s² 丢加速度加分。
-        stop_dist = self.cfg.PARK_STOP_DIST
-        if d_target <= stop_dist:
-            was_hold = (self._park_mode == "hold")
-            hold_ok, hold_why = self._park_hold_ok(msg, slot)
-            now = msg.scene_status.used_time
-            if not hold_ok:
-                if self._park_align_wait_since is None:
-                    self._park_align_wait_since = now
-                    print(f"[PARK] 到点但姿态不达标，继续精修: {hold_why}")
-                waited = now - self._park_align_wait_since
-                if waited < self.cfg.PARK_ALIGN_HOLD_TIMEOUT:
-                    # 精修 2.5s 仍没有进展、车也停住时，改为「向前拉出
-                    # 一小段再倒回来」的揉库，而不是原地等超时后带误差
-                    # 驻车；最多揉 6 次，留足 200s 时限。
-                    if (waited > 2.5 and speed <= 0.08
-                            and self._park_adjust_shuttles < 6
-                            and now < 160.0):
-                        self._park_adjust_shuttles += 1
-                        self._park_adjust_anchor = pos
-                        self._park_phase_start = now
-                        self._park_align_wait_since = None
-                        self._park_mode = "adjust_pull"
-                        print(f"[PARK] 姿态不达标且精修无进展，第 "
-                              f"{self._park_adjust_shuttles} 次向前拉出揉库")
-                        vc.throttle, vc.brake = self._park_pedals(0.0, 1.0)
-                        vc.steering = 0.0
-                        return vc
-                    # 不驻车：继续用低速向车位中心精修，下面的速度/转向
-                    # 逻辑会以最小蠕动速度运行。
-                    self._park_mode = "align_wait"
-                else:
-                    # 揉库次数/时间已用完：按当前姿态驻车，至少完成 5s 保持。
-                    hold_ok = True
-                    print(f"[PARK] 精修超时，按当前姿态驻车: {hold_why}")
-            if hold_ok:
-                self._park_align_wait_since = None
-                if speed <= self.cfg.PARK_HOLD_SPEED:
-                    # 已停稳：满刹保持（静止时加速度为 0，不影响加分）
-                    vc.throttle, vc.brake = 0.0, 1.0
-                    self._park_last_throttle = 0.0
-                    self._park_last_brake = 1.0
-                    # 评分遥测：记录停车误差与保持时间
-                    self._park_phase = ParkPhase.HOLD
-                    if self._park_hold_start is None:
-                        self._park_hold_start = now
-                        self._park_stop_distance = d_target
-                        self._park_stop_heading_err = abs(
-                            self._park_heading_err)
-                        if target is not None:
-                            if slot is not None:
-                                axis = -math.radians(
-                                    getattr(slot, "ori_z", 0.0) or 0.0)
-                                if abs(norm_angle(axis - yaw)) > math.pi / 2:
-                                    axis = norm_angle(axis + math.pi)
-                            else:
-                                axis = yaw
-                            ex, ey = pos.x - target.x, pos.y - target.y
-                            self._park_stop_lateral_err = abs(
-                                -ex * math.sin(axis) + ey * math.cos(axis))
-                            self._park_stop_along_err = (
-                                ex * math.cos(axis) + ey * math.sin(axis))
-                        if slot is not None:
-                            slot_w = getattr(slot, "width", 0.0) or 0.0
-                            if slot_w > msg.main_vehicle.width:
-                                self._park_lateral_tol = max(
-                                    0.10,
-                                    0.5 * (slot_w - msg.main_vehicle.width)
-                                    - self.cfg.VERTICAL_PARK_SLOT_MARGIN)
-                    self._park_hold_time = now - self._park_hold_start
-                    self._park_stopped = True
-                else:
-                    # 低速移动中：刹车限幅 + 斜率限制，避免减速度尖峰
-                    vc.throttle, vc.brake = self._park_pedals(0.0, 1.0)
-                vc.steering = 0.0
-                self._park_mode = "hold"
-                if not was_hold:
-                    print(f"[PARK] 驻车成功: {hold_why}")
-                self._park_stall_since = None
-                self._park_ff = self.cfg.PARK_SLOPE_FEEDFORWARD
-                return vc
-        else:
-            self._park_align_wait_since = None
-
-        # 2) 目标越近越慢；但保留最小蠕动速度，确保能蠕动到停车点
-        if d_target <= self.cfg.PARK_CREEP_DIST:
-            creep = max(self.cfg.PARK_MIN_CREEP_SPEED,
-                        self.cfg.PARK_CREEP_GAIN * d_target)
-            target_speed = min(self.cfg.PARK_CREEP_SPEED, creep)
-        else:
-            # 泊车通道内匀速行驶：固定 2.0m/s（7.2km/h），不再随距离/
-            # 曲率变化；进入最后 6m 才按距离平滑减速到目标点。
-            # 速度低且恒定，贴线修正有足够时间把车带回车道中间。
-            target_speed = 2.0
-
-        # 3) 轨迹进度 + 前进/倒车判断
-        traj_done = (not traj
-                     or distance_2d(pos, traj[-1])
-                     <= self.cfg.PARK_TRAJ_DONE_DIST)
-        idx = None
-        reverse = False
-        if traj and len(traj) >= 2:
-            idx = self._park_path_index(traj, pos)
-            reverse = self._park_path_reverse(traj, idx, pos, yaw)
-        # 平行车位倒车入库：先沿车道向前开过车位，再倒进去。
-        # 轨迹走完（或没有轨迹）时若还没越过车位前端，先继续向前开到
-        # 倒车起步点，不要停在车位旁边硬倒。
-        prepare_target = None
-        if (parallel_slot and slot is not None and traj_done
-                and not self._park_passed_slot(msg, slot)):
-            prepare_target = self._park_start_point(msg, slot)
-            reverse = False
-        elif target is not None and traj_done:
-            reverse = self._park_should_reverse(msg, target, slot, reverse)
-        # 倒车方向锁存：一旦进入倒车段，直到到达目标都不再切回前进。
-        # 否则车到车位附近时目标点落到车后/车前反复变化，会出现
-        # shift/point 每帧来回切、永远停不下来的现象。
-        if reverse:
-            self._park_reverse_latched = True
-        elif d_target > 4.0:
-            self._park_reverse_latched = False
-        if self._park_reverse_latched:
-            reverse = True
-        # 垂直车位且在库口侧方时，无论推荐轨迹最后一段方向如何，
-        # 都强制倒车入库：前进 90° 进垂直车位会扫到邻车/双黄线。
-        if (slot is not None and target is not None and not parallel_slot
-                and d_target < 6.0 and d_target > 1e-6):
-            dx_t, dy_t = target.x - pos.x, target.y - pos.y
-            cos_dir = (dx_t * math.cos(yaw)
-                       + dy_t * math.sin(yaw)) / d_target
-            slot_axis = -math.radians(getattr(slot, "ori_z", 0.0) or 0.0)
-            perp = min(abs(norm_angle(slot_axis - yaw)),
-                       abs(norm_angle(slot_axis + math.pi - yaw))) > 0.9
-            if perp and abs(cos_dir) <= 0.5:
-                reverse = True
-                self._park_reverse_latched = True
-
-        # 推荐轨迹末端到车位之间如果被第一辆车挡住：先向旁边借道绕过去，
-        # 再从车位开口转入。避免像日志里那样直接顶到第一辆车旁停车。
-        avoid_active = False
-        if (target is not None and slot is not None
-                and not self._park_avoid_done):
-            if self._park_avoid_path is None:
-                ob, ob_dist = self._park_front_obstacle(msg, pos, yaw)
-                # 提前转弯：只要前方 20m 内发现挡路车，就立即规划绕行，
-                # 不再等到推荐轨迹末端才打方向。
-                if ob is not None and (traj_done or ob_dist < 15.0):
-                    path = self._park_build_avoid_path(msg, slot, ob)
-                    if path is not None:
-                        self._park_avoid_path = path
-                        self._park_avoid_slot = getattr(slot, "id", None)
-            if self._park_avoid_path is not None:
-                idx_a = closest_point_index(self._park_avoid_path, pos)
-                if (idx_a >= len(self._park_avoid_path) - 2
-                        or distance_2d(
-                            pos, self._park_avoid_path[-1]) < 1.2):
-                    print("[PARK] 绕行结束，挂 R 档倒车入库")
-                    self._park_avoid_done = True
-                    self._park_avoid_path = None
-                    self._park_reverse_entry = True
-                    self._park_reverse_path_pts = None
-                    self._park_traj_idx = None
-                    self._park_reverse_latched = True
-                else:
-                    avoid_active = True
-                    reverse = False
-                    self._park_reverse_latched = False
-        if self._park_reverse_entry:
-            # 先左转到左侧车道、开过车位，再倒车入库
-            reverse = True
-            avoid_active = False
-            self._park_reverse_latched = True
-        self._park_reverse = reverse
-        if prepare_target is not None:
-            target_speed = self.cfg.PARK_SPEED
-        elif reverse:
-            target_speed = min(target_speed, self.cfg.P7_PARK_REVERSE_SPEED)
-        if self._park_reverse_entry and d_target <= 3.0:
-            # 倒车最后 3m 再降速，减小回正后的过冲
-            target_speed = min(target_speed, 0.5)
-        if avoid_active:
-            # 绕车段速度放慢，保证横向净空和舒适性
-            target_speed = min(target_speed, 2.0)
-
-        # 4) 需要换向且车还在动：先刹停，下一帧再换挡。
-        #    刹车限幅，避免换挡前的减速度超过 5m/s²。
-        cur_reverse = (msg.main_vehicle.gear == GearMode.REVERSE)
-        if reverse != cur_reverse and speed > 0.2:
-            vc.gear = msg.main_vehicle.gear
-            vc.throttle, vc.brake = self._park_pedals(0.0, 1.0)
-            vc.steering = 0.0
-            self._park_mode = "shift"
-            self._park_phase = ParkPhase.SHIFT
-            return vc
-        vc.gear = GearMode.REVERSE if reverse else GearMode.DRIVE
-        if reverse:
-            self._park_max_reverse_speed = max(
-                self._park_max_reverse_speed, speed
-            )
-            self._park_phase = ParkPhase.REVERSE
-        else:
-            self._park_phase = ParkPhase.APPROACH
-
-        # 5) 转向：倒车段/轨迹走完后以目标点为准（对齐车位居中）；
-        #    前向接近段继续跟推荐轨迹，避免车还没摆好位置就提前打方向。
-        use_point = (target is not None
-                     and (traj_done
-                          or (d_target <= self.cfg.PARK_ALIGN_DIST
-                              and reverse)))
-        cte = 0.0
-        if self._park_reverse_entry:
-            # 已经在左侧车道开过车位：挂 R 档倒车入库
-            if d_target <= 4.0:
-                self._park_mode = "reverse_align"
-                vc.steering = self._park_steer_to_point(
-                    msg, target, slot, True)
-            else:
-                self._park_mode = "reverse_entry"
-                path = self._park_reverse_path(msg, target, slot)
-                idx = self._park_path_index(path, pos)
-                vc.steering = self._park_traj_steer(
-                    msg, path, idx, True,
-                    lookahead=self.cfg.PARK_PATH_LOOKAHEAD)
-        elif avoid_active and self._park_avoid_path is not None:
-            # 借旁边车道绕过第一辆车
-            self._park_mode = "avoid"
-            vc.steering = steering_control7(
-                pos, yaw, max(speed, 1.0), self._park_avoid_path,
-                self.cfg, self._steer_gain, lookahead=1.8)
-        elif prepare_target is not None:
-            # 向前开到倒车起步点（车尾越过车位前端）
-            self._park_mode = "prepare"
-            vc.steering = steering_control7(pos, yaw, max(speed, 1.0),
-                                           [pos, prepare_target],
-                                           self.cfg, self._steer_gain)
-        elif (not reverse and target is not None and d_target > 8.0):
-            # 泊车通道直行段：沿最近车道中心线直线行驶，不跟推荐轨迹。
-            # 推荐轨迹有时会贴着双黄线，直行段按车道中心走才能稳定
-            # 保持左右余量；速度仍维持上面的恒定 2.0m/s。
-            lane_steer = self._park7_lane_steer(pos, yaw, speed)
-            if lane_steer is not None:
-                self._park_mode = "lane"
-                vc.steering = lane_steer
-            elif traj and idx is not None and not traj_done:
-                self._park_mode = "traj"
-                vc.steering = self._park_traj_steer(msg, traj, idx, reverse)
-                cte, _ = cross_track_error(traj, pos)
-            elif target is not None:
-                self._park_mode = "point"
-                vc.steering = self._park_steer_to_point(
-                    msg, target, slot, reverse)
-            else:
-                self._park_mode = "stop"
-                vc.steering = 0.0
-        elif use_point:
-            self._park_mode = "point"
-            vc.steering = self._park_steer_to_point(msg, target, slot, reverse)
-        elif traj and idx is not None and not traj_done:
-            self._park_mode = "traj"
-            vc.steering = self._park_traj_steer(msg, traj, idx, reverse)
-            cte, _ = cross_track_error(traj, pos)
-        elif target is not None:
-            self._park_mode = "point"
-            vc.steering = self._park_steer_to_point(msg, target, slot, reverse)
-        else:
-            self._park_mode = "stop"
-            vc.steering = 0.0
-
-        # 双黄线防护转向：倒车时把方向回正（车头外摆会扫线）；
-        # 前进时向远离黄线的一侧修正。
-        if line_clear < line_warn:
-            if reverse:
-                if line_clear < 0.22:
-                    fade = clamp((line_clear - 0.05) / 0.17, 0.0, 1.0)
-                    vc.steering *= fade
-            else:
-                self._park_line_guard(msg, vc)
-
-        # 6) 倒车防撞：后方保险杠间距过小就停
-        if reverse:
-            rear = find_rear_vehicle(msg, pos, yaw, self.cfg)
-            if rear is not None:
-                gap = math.hypot(rear.pos_x - pos.x, rear.pos_y - pos.y)
-                ego_len = float(getattr(msg.main_vehicle, "length", 4.5) or 4.5)
-                rear_len = float(getattr(rear, "length", 4.5) or 4.5)
-                bumper = gap - (ego_len + rear_len) / 2.0
-                # 倒车入库时车尾正对着车位深处，车位后方没有车；
-                # 邻车在两侧，不能用 0.6m 的通用硬间距把车刹在库口。
-                hard_gap = (0.08 if (reverse and slot is not None)
-                            else self.cfg.PARK_REVERSE_HARD_GAP)
-                if bumper < hard_gap:
-                    target_speed = 0.0
-
-        # 7) 横向偏差偏大：再降速回正，减少压线概率
-        if abs(cte) > self.cfg.PARK_LAT_SLOW:
-            target_speed = min(target_speed, self.cfg.PARK_SLOW_SPEED)
-
-        # 7b) 车身四周障碍物接近保护（碰撞 5*v）：贴着别人车时降速，
-        #     快贴上就停车。竖向/横向都用车身矩形算，转弯扫掠也能兜住。
-        if self._park_gap < self.cfg.PARK_COLLISION_GAP:
-            # 倒车入库本来就要从两辆邻车之间穿过去，车身矩形间距
-            # 在车位口附近很容易小于 0.15m。此时不能用通用碰撞阈值
-            # 把车永久刹停在库口（日志里停在距车位中心 2.9m 不动）；
-            # 只要还没真正贴住（<0.04m）就低速蠕动入位。
-            if (reverse and slot is not None
-                    and self._park_gap >= 0.04):
-                target_speed = min(target_speed, self.cfg.PARK_NEAR_SPEED)
-            else:
-                target_speed = 0.0
-        elif self._park_gap < self.cfg.PARK_CAUTION_GAP:
-            target_speed = min(target_speed, self.cfg.PARK_NEAR_SPEED)
-
-        # 7c) 双黄线防护：按余量分级。前进时必须保留速度用于打方向；
-        #     倒车时贴得更近才降速，避免车头外摆扫线。
-        if not reverse:
-            if line_clear < 0.30:
-                target_speed = min(target_speed, 1.2)
-            if line_clear < 0.10:
-                target_speed = min(target_speed, 0.6)
-            if line_clear < 0.03:
-                target_speed = min(target_speed, 0.3)
-            if line_clear < 0.01:
-                target_speed = 0.0
-        else:
-            if line_clear < 0.22:
-                target_speed = min(target_speed, 0.3)
-            if line_clear < 0.05:
-                target_speed = 0.0
-
-        # 8) 速度闭环 + 坡道自适应油门前馈
-        throttle, brake = tracking_speed_control(speed, target_speed, self.cfg)
-        if target_speed > 0.1:
-            self._park_ff += self.cfg.PARK_FF_GAIN * (target_speed - speed)
-            self._park_ff = min(self.cfg.PARK_FF_MAX,
-                                max(0.0, self._park_ff))
-            if throttle > 0.0:
-                throttle = min(1.0, throttle + self._park_ff)
-        else:
-            self._park_ff = self.cfg.PARK_SLOPE_FEEDFORWARD
-
-        # 9) 卡住检测：该走了却一直不动（坡道阻力太大），1s 后强制给油
-        now = msg.scene_status.used_time
-        if target_speed > 0.2 and speed < 0.05:
-            if self._park_stall_since is None:
-                self._park_stall_since = now
-            elif now - self._park_stall_since >= self.cfg.PARK_STALL_TIME:
-                throttle = max(throttle, 0.75)
-                brake = 0.0
-                self._park_ff = max(self._park_ff, 0.45)
-        else:
-            self._park_stall_since = None
-
-        # 9b) 连续 4s 有目标速度却不动（被库口/邻车卡住）：拉出揉库一次，
-        #     换一个起点再倒，而不是永远顶在库口。
-        if (self._park_stall_since is not None
-                and now - self._park_stall_since >= 4.0
-                and target is not None and d_target < 6.0
-                and self._park_adjust_shuttles < 6 and now < 160.0):
-            self._park_adjust_shuttles += 1
-            self._park_adjust_anchor = pos
-            self._park_phase_start = now
-            self._park_mode = "adjust_pull"
-            print(f"[PARK] 在库口附近卡住 4s，第 "
-                  f"{self._park_adjust_shuttles} 次向前拉出揉库")
-            vc.throttle, vc.brake = self._park_pedals(0.0, 1.0)
-            vc.steering = 0.0
-            return vc
-
-        vc.throttle, vc.brake = self._park_pedals(throttle, brake)
-        # 双黄线硬保护：前进时保留小油门用于回正，只有几乎贴上
-        # （<0.02m）才刹停；倒车更保守（<0.05m 停）。
-        if not reverse:
-            if line_clear < 0.30:
-                vc.throttle = min(vc.throttle, 0.30)
-            if line_clear < 0.10:
-                vc.throttle = min(vc.throttle, 0.15)
-            if line_clear < 0.03:
-                vc.throttle = min(vc.throttle, 0.08)
-            if line_clear < 0.01:
-                vc.throttle = 0.0
-                vc.brake = max(vc.brake, 0.6)
-        else:
-            if line_clear < 0.22:
-                vc.throttle = min(vc.throttle, 0.06)
-                vc.brake = max(
-                    vc.brake, min(0.3, (0.22 - line_clear) * 2.0))
-            if line_clear < 0.05:
-                vc.throttle = 0.0
-                vc.brake = max(vc.brake, 0.6)
-        # 倒车时一旦只剩 <0.10m 余量并停住：不要再往黄线里打方向，
-        # 向前拉出后重新倒车（多把揉库），保证车身不碰双黄线。
-        if (reverse and line_clear < 0.10 and speed <= 0.05
-                and target is not None
-                and d_target > self.cfg.PARK_STOP_DIST
-                and self._park_adjust_shuttles < 6 and now < 160.0):
-            self._park_adjust_shuttles += 1
-            self._park_adjust_anchor = pos
-            self._park_phase_start = now
-            self._park_mode = "adjust_pull"
-            print(f"[PARK] 倒车距黄线仅 {line_clear:.2f}m，向前拉出重新倒车"
-                  f"（第 {self._park_adjust_shuttles} 次）")
-            vc.throttle = 0.0
-            vc.brake = max(vc.brake, 0.6)
-            vc.steering = 0.0
-            return vc
-        # 每 0.5s 打印一次贴线修正状态，便于核对是否真的在回正。
-        if line_clear < line_warn:
-            if now - getattr(self, "_park_line_dbg_t", -9.0) >= 0.5:
-                self._park_line_dbg_t = now
-                print(f"[PARK] 黄线余量 {line_clear:.2f}m "
-                      f"steer={vc.steering:+.2f} v={speed:.2f} "
-                      f"d={d_target:.1f}m reverse={reverse}")
-        return vc
-
-    def _park7_lane_steer(self, pos: Vector3, yaw: float,
-                          speed: float) -> float | None:
-        """泊车通道直行段：沿最近车道中心线纯追踪，返回转向或 None。
-
-        直行段不再跟随推荐轨迹：推荐轨迹在库口前可能已经偏向一侧，
-        跟着它走会把车带到双黄线附近。车道中心线能保证左右两侧
-        （含双黄线）都有稳定余量。
-        """
-        if not self._lane_index:
-            self._build_lane_index5(self._static)
-        base = self._nearest_lane5(pos, yaw)
-        if base is None:
-            return None
-        _lane_obj, pts, _cum = base
-        if len(pts) < 2:
-            return None
-        return steering_control7(
-            pos, yaw, max(speed, 1.0), pts, self.cfg,
-            self._steer_gain, lookahead=3.0)
-
-    def _park7_adjust_pull(self, msg: SimCarMsg) -> VehicleControl:
-        """揉库：向前驶出车位约 1m，再回到倒车流程重新入位。
-
-        只在「已到点但姿态不达标、精修 2.5s 没进展」时触发；拉出过程
-        守住双黄线和邻车，结束后清掉路径/倒车锁存，让主流程重新判断
-        倒车方向，从而形成「拉出—倒回—再检查」的循环调整。
-        """
-        pos = ego_pos(msg)
-        yaw = ego_yaw_rad(msg)
-        speed = abs(msg.main_vehicle.speed)
-        now = msg.scene_status.used_time
-        vc = VehicleControl()
-        vc.gear = GearMode.DRIVE
-        vc.steering = 0.0
-        throttle, brake = tracking_speed_control(speed, 0.35, self.cfg)
-        vc.throttle, vc.brake = self._park_pedals(throttle, brake)
-
-        line_clear = self._park_vertical_pose_line_clearance(msg, pos, yaw)
-        line_warn = max(0.20, self.cfg.PARK_VERTICAL_LINE_CLEAR)
-        if line_clear < line_warn:
-            # 前进拉出时靠转向回正脱离黄线，不额外制动。
-            self._park_line_guard(msg, vc)
-            vc.throttle = min(vc.throttle, 0.30)
-        if line_clear < 0.10:
-            vc.throttle = min(vc.throttle, 0.15)
-        if line_clear < 0.03:
-            vc.throttle = min(vc.throttle, 0.08)
-        if line_clear < 0.01:
-            vc.throttle = 0.0
-            vc.brake = max(vc.brake, 0.6)
-
-        moved = (distance_2d(pos, self._park_adjust_anchor)
-                 if self._park_adjust_anchor is not None else 0.0)
-        pull = min(2.0, 0.9 + 0.3 * self._park_adjust_shuttles)
-        elapsed = now - self._park_phase_start
-        gap = self._park_obstacle_gap(msg, pos, yaw)
-        if (moved >= pull or elapsed > 4.0
-                or line_clear < 0.05 or gap < 0.04):
-            # 拉出结束：清掉路径/倒车锁存，下一帧重新点对点入位。
-            self._park_mode = ""
-            self._park_reverse_latched = False
-            self._park_traj_idx = None
-            self._park_align_wait_since = None
-            vc.throttle = 0.0
-            vc.brake = 0.6
-            vc.steering = 0.0
-        return vc
-
-
-# ============================ 入口 ============================
-
+    # [泊车] 入位保持 | 任务：记录停车误差并进入 5s 保持阶段
     def _park_enter_hold(self, msg: SimCarMsg) -> VehicleControl:
         """进入保持阶段：停在车位内保持 5s。"""
         self._park_phase = ParkPhase.HOLD
@@ -17385,6 +14389,7 @@ class SingleCarController:
                 )
         return self._park_hold(msg)
 
+    # [泊车] 入位保持 | 任务：挂 P 挡满刹，保持速度/加速度为 0 共 5s
     def _park_hold(self, msg: SimCarMsg) -> VehicleControl:
         """车辆速度、加速度均为 0 并保持 5s（规则 2.21/2.23）。"""
         vc = VehicleControl()
@@ -17418,6 +14423,7 @@ class SingleCarController:
 #   → 跟车防撞 → 纵向级联控制 → 纯追踪转向。
 # 原有 SingleCarController 中的 _control_crossroads/_control_left_turn
 # 只保留薄委托入口，实际控制全部由 LiIntersectionController 完成。
+# [场景] 十字路口通行 / 无保护左转 | 任务：li 管线速度、间距、信号灯与行人参数
 class LiConfig:
     INTERSECTION_SPEED = 8.0     # 路口巡航速度 m/s
     MAX_SPEED = 15.8             # 硬上限
@@ -17456,30 +14462,36 @@ class LiConfig:
     PEDESTRIAN_LATERAL = 5.0
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：li 管线数值限幅（复用通用 clamp）
 def _li_clamp(value: float, lower: float, upper: float) -> float:
-    return lower if value < lower else upper if value > upper else value
+    return clamp(value, lower, upper)
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：li 管线角度归一化（复用通用实现）
 def _li_wrap_angle(rad: float) -> float:
-    return (rad + math.pi) % (2.0 * math.pi) - math.pi
+    return norm_angle(rad)
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：从点对象提取平面坐标
 def _li_xy(point) -> tuple[float, float]:
     if hasattr(point, "x") and hasattr(point, "y"):
         return float(point.x), float(point.y)
     return float(point[0]), float(point[1])
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：读取自车航向（li 坐标系）
 def _li_ego_yaw(msg) -> float:
     """航向角。官方示例用 -radians(ori_z) 与 msg.trajectory 对齐。"""
     return -math.radians(float(msg.pose_gnss.ori_z))
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：平滑插值
 def _li_smoothstep(t: float) -> float:
     t = _li_clamp(t, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：去除相邻重复路径点
 def _li_dedupe_points(points, min_dist: float = 0.05):
     result: list[tuple[float, float]] = []
     for point in points:
@@ -17493,9 +14505,11 @@ def _li_dedupe_points(points, min_dist: float = 0.05):
     return result
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：路径弧长投影、取点、切向与曲率限速
 class LiPath:
     """离散路径 + 弧长参数化投影（Frenet 坐标 s/d）。"""
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：构建路径点列与累计弧长表
     def __init__(self, points):
         pts = _li_dedupe_points(points)
         if len(pts) == 1:
@@ -17512,13 +14526,16 @@ class LiPath:
         self.length = total
 
     @property
+    # [场景] 十字路口通行 / 无保护左转 | 任务：判断路径是否为空
     def is_empty(self) -> bool:
         return len(self.points) < 2 or self.length < 0.5
 
     @property
+    # [场景] 十字路口通行 / 无保护左转 | 任务：返回路径终点坐标
     def end(self) -> tuple[float, float]:
         return self.points[-1]
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：把点投影到路径，返回弧长/横向误差/段号
     def project(self, x: float, y: float, hint: int | None = None,
                 window: int = 120) -> tuple[float, float, int]:
         n = len(self.points)
@@ -17557,6 +14574,7 @@ class LiPath:
             return self.project(x, y, hint=None)
         return best_s, best_d, best_i
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按弧长定位所在线段
     def _segment_index(self, s: float) -> int:
         s = _li_clamp(s, 0.0, self.length)
         lo, hi = 0, len(self.seg_len) - 1
@@ -17568,6 +14586,7 @@ class LiPath:
                 hi = mid
         return lo
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按弧长取路径点
     def point_at(self, s: float) -> tuple[float, float]:
         s = _li_clamp(s, 0.0, self.length)
         i = self._segment_index(s)
@@ -17579,6 +14598,7 @@ class LiPath:
         bx, by = self.points[i + 1]
         return ax + t * (bx - ax), ay + t * (by - ay)
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按弧长取路径切向角
     def heading_at(self, s: float) -> float:
         s = _li_clamp(s, 0.0, self.length)
         i = self._segment_index(s)
@@ -17588,6 +14608,7 @@ class LiPath:
             bx, by = self.points[i + 2]
         return math.atan2(by - ay, bx - ax)
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：取平滑后的路径切向角
     def smooth_heading(self, s: float, half: float = 2.0) -> float:
         a = self.point_at(max(0.0, s - half))
         b = self.point_at(min(self.length, s + half))
@@ -17595,6 +14616,7 @@ class LiPath:
             return self.heading_at(s)
         return math.atan2(b[1] - a[1], b[0] - a[0])
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：估算前方弧长内最大曲率
     def max_curvature_ahead(self, s: float, ahead: float,
                             step: float = 3.0) -> float:
         s0 = _li_clamp(s, 0.0, self.length)
@@ -17614,6 +14636,7 @@ class LiPath:
             cur = nxt
         return max_curv
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：计算指定弧长处的曲率
     def curvature_at(self, s: float, half: float = 2.0) -> float:
         lo = max(0.0, s - half)
         hi = min(self.length, s + half)
@@ -17623,6 +14646,7 @@ class LiPath:
         return abs(_li_wrap_angle(
             self.smooth_heading(hi) - self.smooth_heading(lo))) / arc
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按前方曲率给出限速
     def speed_limit_ahead(self, s: float, ahead: float,
                           lateral_accel: float, decel: float,
                           base: float) -> float:
@@ -17655,6 +14679,7 @@ _LI_STRAIGHT, _LI_LEFT_TURN, _LI_RIGHT_TURN = "straight", "left", "right"
 
 
 @dataclass
+# [场景] 十字路口通行 / 无保护左转 | 任务：路口前车/行人数据结构
 class LiIntersectionLead:
     obstacle: object
     s: float
@@ -17665,6 +14690,7 @@ class LiIntersectionLead:
 
 
 @dataclass
+# [场景] 十字路口通行 / 无保护左转 | 任务：信号灯决策结果数据结构
 class LiSignalDecision:
     light_id: str
     road_id: str
@@ -17676,14 +14702,17 @@ class LiSignalDecision:
     distance_to_stop: float
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：判断障碍物类型是否为机动车
 def _li_is_vehicle(ob) -> bool:
     return ob.type in _LI_VEHICLE_TYPES
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：判断障碍物类型是否为行人
 def _li_is_pedestrian(ob) -> bool:
     return ob.type in _LI_VULNERABLE_TYPES
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：按路径走向判断直行/左转/右转
 def _li_planned_movement(path: LiPath, ego_s: float) -> str:
     """按前方 20m 的航向变化判断直行/左转/右转。"""
     if path.length < 2.0:
@@ -17702,6 +14731,7 @@ def _li_planned_movement(path: LiPath, ego_s: float) -> str:
     return _LI_STRAIGHT
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：搜索路径前方同车道前车
 def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
                    ref_yaw=None) -> list[LiIntersectionLead]:
     lateral = cfg.FOLLOW_LATERAL if lateral is None else lateral
@@ -17732,6 +14762,7 @@ def _li_find_leads(msg, path, ego_s, cfg, lateral=None,
     return leads
 
 
+# [场景] 十字路口通行 / 无保护左转 / 有行人右转 | 任务：搜索路口附近可能横穿的行人
 def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiIntersectionLead]:
     x0 = float(msg.pose_gnss.pos_x)
     y0 = float(msg.pose_gnss.pos_y)
@@ -17758,6 +14789,7 @@ def _li_find_pedestrians(msg, path, ego_s, cfg) -> list[LiIntersectionLead]:
     return result
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：取指定转向对应的灯态（圆盘/箭头）
 def _li_state_for_movement(light, movement: str):
     if movement == _LI_LEFT_TURN:
         return light.left_state, light.left_remaining_time
@@ -17766,6 +14798,7 @@ def _li_state_for_movement(light, movement: str):
     return light.straight_state, light.straight_remaining_time
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：求前方第一条斑马线的弧长
 def _li_first_zebra_s(static, path: LiPath, ego_s: float,
                       s_light: float):
     """找自车前方、该路口附近的第一条斑马线（ZEBRA_CROSSING）弧长。"""
@@ -17802,6 +14835,7 @@ def _li_first_zebra_s(static, path: LiPath, ego_s: float,
     return min(candidates)
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：求信号灯对应停止线的弧长
 def _li_stop_line_s(static, light, path: LiPath, ego_s: float,
                     s_light: float):
     """在静态道路数据中找自车前方、该灯之前、离自车最近的停止线。"""
@@ -17842,6 +14876,7 @@ def _li_stop_line_s(static, light, path: LiPath, ego_s: float,
     return min(candidates) if candidates else None
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：求指定道路前方第一条停止线的弧长
 def _li_first_stop_line_s(static, road_id: str, path: LiPath,
                           ego_s: float, s_light: float, after_s: float):
     """找斑马线之后、灯附近的第一条道路停止线（第二个停车点）。"""
@@ -17849,6 +14884,7 @@ def _li_first_stop_line_s(static, road_id: str, path: LiPath,
         return None
     candidates: list[float] = []
 
+    # [十字路口通行 / 无保护左转] 冲突检测 | 任务：收集路径附近的候选冲突车辆点
     def add_point(point) -> None:
         px, py = _li_xy(point)
         ps, _, _ = path.project(px, py)
@@ -17881,6 +14917,7 @@ def _li_first_stop_line_s(static, road_id: str, path: LiPath,
     return min(candidates) if candidates else None
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：按坐标匹配最近道路 id
 def _li_nearest_road_id(static, x: float, y: float):
     """按车道中心线（或道路首尾线段）找自车最近的道路 ID。"""
     if static is None:
@@ -17916,6 +14953,7 @@ def _li_nearest_road_id(static, x: float, y: float):
     return best_id
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：选出本车道路前方信号灯并做状态校验
 def _li_find_signal(msg, static, path: LiPath, ego_s: float,
                     cfg: LiConfig, movement: str):
     """找前方最近、且与本车规划方向相关的交通灯。"""
@@ -17993,6 +15031,7 @@ def _li_find_signal(msg, static, path: LiPath, ego_s: float,
     return best
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：检测路口横向/对向冲突车流
 def _li_cross_traffic_ahead(msg, path, ego_s, cfg,
                             ego_id=None) -> list[LiIntersectionLead]:
     """路口内可能与本车冲突、且正在移动的车辆。"""
@@ -18026,19 +15065,23 @@ def _li_cross_traffic_ahead(msg, path, ego_s, cfg,
     return result
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：按 v=sqrt(2as) 计算接近停止线的限速
 def _li_approach_speed(distance: float, decel: float,
                        floor: float = 0.0) -> float:
     return max(floor, math.sqrt(
         2.0 * max(decel, 0.1) * max(distance, 0.0)))
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：纵向级联控制（目标速度→踏板）
 class LiLongitudinalController:
     """纵向级联控制：目标速度斜率前馈 + 速度误差 P + 积分。"""
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：初始化纵向级联控制器状态
     def __init__(self, cfg: LiConfig):
         self.cfg = cfg
         self.reset()
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：复位纵向控制积分/滤波状态
     def reset(self):
         self.last_throttle = 0.0
         self.last_brake = 0.0
@@ -18051,6 +15094,7 @@ class LiLongitudinalController:
         self._target_slope = 0.0
         self._accel = 0.0
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：速度误差→油门/刹车，带斜率与加速度限幅
     def command(self, speed: float, target: float,
                 now: float) -> tuple[float, float]:
         cfg = self.cfg
@@ -18128,20 +15172,25 @@ class LiLongitudinalController:
         return throttle, brake
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：横向纯追踪控制
 class LiPurePursuit:
+    # [场景] 十字路口通行 / 无保护左转 | 任务：初始化横向纯追踪控制器状态
     def __init__(self, cfg: LiConfig):
         self.cfg = cfg
         self.last_steering = 0.0
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：复位转向平滑状态
     def reset(self):
         self.last_steering = 0.0
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按车速计算纯追踪前视距离
     def lookahead(self, speed: float) -> float:
         cfg = self.cfg
         return _li_clamp(
             cfg.LOOKAHEAD_MIN + cfg.LOOKAHEAD_GAIN * abs(speed),
             cfg.LOOKAHEAD_MIN, cfg.LOOKAHEAD_MAX)
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：沿路径计算方向盘转角并做平滑
     def command(self, msg, path: LiPath, ego_s: float, speed: float,
                 cross_track: float = 0.0,
                 cross_gain: float = 0.10) -> float:
@@ -18170,9 +15219,11 @@ class LiPurePursuit:
         return steering
 
 
+# [场景] 十字路口通行 / 无保护左转 | 任务：选灯/停车/让行/跟车/转向的完整路口管线
 class LiIntersectionController:
     """li.py 路口管线：十字路口通行 / 无保护左转专用。"""
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：建立路口管线、路径与控制器
     def __init__(self, static, cfg: LiConfig | None = None):
         self.static = static
         self.cfg = cfg or LiConfig()
@@ -18196,6 +15247,7 @@ class LiIntersectionController:
         self._sig_last_d_stop = float("inf")
         self._reset_signal_state()
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：复位信号灯多帧确认与让行状态
     def _reset_signal_state(self):
         self._red_commit = False
         self._red_stopped_since = None
@@ -18217,6 +15269,7 @@ class LiIntersectionController:
         self._last_target = 0.0
         self._sig_last_d_stop = float("inf")
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：刷新路口名称与路径选择所需信息
     def _refresh_scene(self, msg):
         name = str(msg.scene_status.sub_scene_name)
         used = float(msg.scene_status.used_time)
@@ -18233,6 +15286,7 @@ class LiIntersectionController:
             self.pursuit.reset()
         self._last_used_time = used
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：选择推荐轨迹或备用左转路径
     def _select_path(self, msg) -> LiPath:
         traj = getattr(msg, "trajectory", None) or []
         if len(traj) >= 2:
@@ -18247,6 +15301,7 @@ class LiIntersectionController:
             return self._last_path
         return LiPath([(0.0, 0.0), (0.0, 0.0)])
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按曲率/限速牌计算基础目标速度
     def _base_speed(self, msg, path: LiPath, ego_s: float,
                     sim_now: float) -> float:
         cfg = self.cfg
@@ -18281,6 +15336,7 @@ class LiIntersectionController:
             self._base_time = sim_now
         return max(0.0, target)
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：判断当前灯态是否必须停在线前
     def _must_stop_at_signal(self, msg, measure_path,
                              signal: LiSignalDecision, speed):
         cfg = self.cfg
@@ -18293,6 +15349,7 @@ class LiIntersectionController:
             return signal.distance_to_stop > brake_dist, "yellow"
         return False, ""
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：红灯/黄灯停车曲线与绿灯放行约束
     def _signal_constraint(self, msg, path, measure_path, measure_s,
                            ego_s, speed, target):
         cfg = self.cfg
@@ -18441,6 +15498,7 @@ class LiIntersectionController:
         )
         return max(0.0, target), True
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：处理第二条停止线的二次停车
     def _second_stop_constraint(self, msg, _measure_path, measure_s,
                                 speed, target):
         """斑马线停车并绿灯起步后，在真正停止线前 0~3m 再停一次。"""
@@ -18476,6 +15534,7 @@ class LiIntersectionController:
                                self.cfg.DECEL)), True
 
     @staticmethod
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按信号灯 id 查当前灯态
     def _signal_state_by_id(msg, light_id: str):
         for group in getattr(msg, "traffic_light_groups", []):
             for light in group.traffic_lights:
@@ -18483,6 +15542,7 @@ class LiIntersectionController:
                     return light.straight_state.name
         return None
 
+    # [场景] 十字路口通行 / 无保护左转 / 有行人右转 | 任务：行人走廊/预测碰撞约束，必要时刹停
     def _pedestrian_constraint(self, msg, path, ego_s, target):
         peds = _li_find_pedestrians(msg, path, ego_s, self.cfg)
         if not peds:
@@ -18497,6 +15557,7 @@ class LiIntersectionController:
             return 0.0, True
         return max(0.0, target), True
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：路口内对横向/对向车流的让行判断
     def _intersection_yield(self, msg, path, measure_s, ego_s, target):
         movement = _li_planned_movement(path, ego_s)
         signal = self._last_signal
@@ -18521,6 +15582,7 @@ class LiIntersectionController:
             return 0.0, True
         return min(target, max(0.0, nearest.ds - 6.0)), True
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按前车间距限制目标速度
     def _follow_constraint(self, msg, path, ego_s, speed, target,
                            sim_now):
         """路口内跟车/防撞（li.py 非跟随场景分支）。"""
@@ -18539,9 +15601,11 @@ class LiIntersectionController:
             and raw_gap < self.cfg.SAFETY_GAP + 2.5)
 
     @staticmethod
+    # [场景] 十字路口通行 / 无保护左转 | 任务：返回自车半车长
     def _half_length(msg) -> float:
         return float(msg.main_vehicle.length) * 0.5
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：输出满刹停车指令
     def _brake(self) -> VehicleControl:
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
@@ -18549,6 +15613,7 @@ class LiIntersectionController:
         vc.brake = 1.0
         return vc
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：按规划转向打左/右转向灯
     def _blinkers(self, path: LiPath, ego_s: float):
         movement = _li_planned_movement(path, ego_s)
         if movement == _LI_LEFT_TURN:
@@ -18557,6 +15622,7 @@ class LiIntersectionController:
             return False, True
         return False, False
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：周期输出路口管线遥测
     def _log(self, msg, path, ego_s, ego_d, speed, target, vc):
         now = float(msg.scene_status.used_time)
         if now - self._last_log < 1.0:
@@ -18571,6 +15637,7 @@ class LiIntersectionController:
             f"cross={ego_d:+.2f} thr={vc.throttle:.2f} "
             f"brk={vc.brake:.2f} steer={vc.steering:+.2f}")
 
+    # [场景] 十字路口通行 / 无保护左转 | 任务：每帧串联选路径→限速→约束→控制→日志
     def step(self, msg) -> VehicleControl:
         self._refresh_scene(msg)
         x = float(msg.pose_gnss.pos_x)
@@ -18625,6 +15692,7 @@ class LiIntersectionController:
         return vc
 
 
+# [通用] 感知工具 | 任务：把前车速度向量转换为标量车速
 def front_speed_scalar(front) -> float:
     """前车速度标量（ObstacleInfo 只有 vel_x/vel_y/vel_z）。"""
     return math.hypot(front.vel_x, front.vel_y)
@@ -18634,18 +15702,21 @@ def front_speed_scalar(front) -> float:
 _current_api: SceneAPI | None = None
 
 
+# [入口] 热键 | 任务：空格键重开当前场景元素
 def _retry_current():
     """重开当前场景元素（热键 Space）。"""
     if _current_api is not None:
         _current_api.retry_level()
 
 
+# [入口] 热键 | 任务：N 键跳过当前场景元素
 def _skip_current():
     """跳过当前场景元素（热键 N）。"""
     if _current_api is not None:
         _current_api.skip_level()
 
 
+# [入口] 单场景运行 | 任务：连接场景→逐帧决策下发→结束时输出报告
 def run_one_scene():
     """连接一个场景并运行到场景结束；结束后返回，由常驻循环重新连接。"""
     global _current_api
@@ -18669,6 +15740,7 @@ def run_one_scene():
         print("[结束] 场景结束，等待下一个场景")
 
 
+# [入口] 主程序 | 任务：注册热键并进入常驻模式，连续运行赛题场景
 def main():
     print("[controller] single_car_controller(2).py | "
           "垂直泊车=车尾先入+倒车入库+白线保护")
@@ -18702,3 +15774,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
