@@ -235,8 +235,15 @@ class Config:
     # 普通道路行驶：小油门即可起步和巡航，限制幅值及增长步长，避免
     # 油门在相邻帧大幅跳变而引起纵向加速度上下振荡。
     NORMAL_THROTTLE_CAP = 0.20        # 普通行驶油门上限
+    # 通用巡航（_control_speed_regulated 的非 U 弯分支）油门上限。实车/前序
+    # 题目实测：0.05 可起步、0.20 可正常跑完全程且无明显震荡；而分支原来的
+    # 0.45/0.75 上限在仿真「小油门大加速度」特性下容易冲高再被 ACCEL_GUARD
+    # 切断，形成加速度震荡。需要更高上限的分支请显式传 max_throttle。
+    SPEED_REG_MAX_THROTTLE = 0.20
     NORMAL_START_THROTTLE = 0.05      # 低速起步油门上限
     NORMAL_THROTTLE_SLEW = 0.01       # 行驶中每帧油门最大增加量
+    NORMAL_THROTTLE_SLEW_DOWN = 0.03  # 行驶中每帧油门最大减少量（收油也限速率，
+                                      # 避免 0.20→0 的阶跃把加速度打出一个负尖峰）
     NORMAL_START_THROTTLE_SLEW = 0.005  # 低速时每帧油门最大增加量
     # 全场景自适应起步：固定 0.05 油门在高增益车辆上仍可能超过
     # 5m/s²，因此从极小踏板开始，按实测加速度逐步放大/收缩上限。
@@ -247,6 +254,13 @@ class Config:
     START_ACCEL_TARGET = 1.2       # 起步期望加速度 m/s²
     START_ACCEL_GUARD = 3.2        # 超过该值收缩油门上限 m/s²
     START_ACCEL_CUT = 4.0          # 超过该值本帧直接收油 m/s²
+    # 达到起步车速后的交接：原逻辑要等自适应上限慢慢爬到分支请求值
+    # （0.02/s），实测整个 0→4.8m/s 加速段都被压在 0.001~0.02 的
+    # 「小油门大加速度」区，物理加速度超过 5m/s² 丢掉加分。交接期改为
+    # 按 START_HANDOFF_RATE 快速放开，并最多 START_HANDOFF_TIME 秒后
+    # 直接交回分支控制。
+    START_HANDOFF_TIME = 0.8       # 交接最长持续时间 s
+    START_HANDOFF_RATE = 0.25      # 交接期油门上限每秒放开的量
     FOLLOW_GAP = 5.0             # 跟车目标「中心点间距」m（规则以中心点计）
     FOLLOW_LATERAL_TOL = 3.0     # 判定「同车道前车」的横向容差 m
     STOP_REACH_DIST = 1.0        # 判定「到达目标点」的距离阈值 m
@@ -289,7 +303,7 @@ class Config:
     U_TURN_LOOKAHEAD_K = 0.55      # U 型弯纯追踪前瞻 = 速度 × K
     U_TURN_MIN_LOOKAHEAD = 3.5     # U 型弯最小前瞻 m
     U_TURN_MAX_LOOKAHEAD = 6.0     # U 型弯最大前瞻 m
-    U_TURN_MAX_THROTTLE = 0.45     # U 型弯油门硬上限
+    U_TURN_MAX_THROTTLE = 0.20     # U 型弯油门硬上限（与普通巡航一致）
     U_TURN_MAX_BRAKE = 0.45        # U 型弯刹车硬上限
     U_TURN_START_THROTTLE = 0.08   # 起步油门，极小步自适应放大，防止第一脚就超 5
     U_TURN_START_BRAKE = 0.12      # 初始刹车，极小步自适应放大
@@ -299,6 +313,10 @@ class Config:
     DECEL_TARGET = 1.6             # 目标纵向减速度 m/s²
     ACCEL_GUARD = 3.2              # 实测加速度超过该值强制收油门（距 5 留 1.8 余量）
     DECEL_GUARD = 3.2              # 实测减速度超过该值强制松刹车
+    ACCEL_GUARD_RELEASE = 2.4      # 回落到该值以下才解除加速度保护（滞回，防止阈值附近
+                                   # 逐帧切断/恢复油门造成加速度震荡）
+    DECEL_GUARD_RELEASE = 2.4      # 减速度保护解除阈值 m/s²
+    ACCEL_FILTER_TAU = 0.12        # 纵向加速度一阶低通时间常数 s（与帧率无关）
     STEER_FILTER = 0.5             # 转向一阶平滑系数（0~1，越大越平滑）
     STEER_RATE_LIMIT = 0.20        # 每帧转向最大变化量
 
@@ -363,7 +381,7 @@ class Config:
     # 终点检查点仍在原车道。「低速车道超车」指从右侧抢行，因此这里
     # 只做一次向左邻道变道：进左邻道超越原车道前车，越过前车后回原
     # 车道，禁止来回连续变道超车。
-    COMPLEX_THROTTLE_CAP = 0.85       # 复杂超车直道油门上限（其它场景仍 0.45）
+    COMPLEX_THROTTLE_CAP = 0.30       # 复杂超车直道油门上限（原 0.85 易冲高丢加速度加分）
     COMPLEX_LANE_WIDTH = 3.5          # 车道宽兜底 m
     COMPLEX_HIGH_OFFSET = 3.5         # 左邻车道横向偏移兜底（一次变道）m
     COMPLEX_MAX_OFFSET = 12.0         # 横向偏移硬上限，防止越过左边界 m
@@ -940,7 +958,13 @@ class Config:
 
     # ---- 左侧车道超车（规则 2.14，移植自 single_car_controller5.py） ----
     FOLLOW_RANGE = 60.0               # 前车搜索范围 m
-    KP_SPEED = 0.9                    # 精确速度环 P 增益（泊车/跟车原标定）
+    # 精确速度环 P 增益。原值 0.9 时 1m/s 速度误差就要求 0.9 油门，普通
+    # 巡航油门上上限（0.20）在 0.22m/s 误差处即饱和；误差一过零油门立刻
+    # 回 0，形成「给油—收油」极限环，实测加速度随之上下来回震荡。
+    # 仿真执行还有 0.2~0.4s 延迟，回路增益 ≈ Kp×A_FULL_THROTTLE 约为 4/s，
+    # 偏低相位裕度。降到 0.3 后回路增益约 1.35/s，仍能跟上目标速度。
+    KP_SPEED = 0.3
+    SPEED_DEADBAND = 0.15             # 速度环死区 m/s，抑制目标点附近往复
     A_FULL_THROTTLE = 4.5             # 满油门对应加速度估计 m/s²
     A_FULL_BRAKE = 7.5                # 满刹车对应减速度估计 m/s²
     LANE_PEDAL_SLEW = 0.15            # 每帧踏板最大变化量
@@ -1899,8 +1923,13 @@ def steering_control5(pos: Vector3, yaw: float, speed: float,
 
 def tracking_speed_control5(current: float, target: float,
                             cfg: Config) -> tuple[float, float]:
-    """精确速度环：不带常值前馈的 P 控制。"""
-    accel = (target - current) * cfg.KP_SPEED
+    """精确速度环：不带常值前馈的 P 控制（带死区）。"""
+    err = target - current
+    if abs(err) <= cfg.SPEED_DEADBAND:
+        err = 0.0
+    else:
+        err -= math.copysign(cfg.SPEED_DEADBAND, err)
+    accel = err * cfg.KP_SPEED
     if accel > 0:
         return min(accel, 1.0), 0.0
     brake = min(-accel * 0.5, 1.0)
@@ -2350,7 +2379,15 @@ def tracking_speed_control(current: float, target: float,
     稳态略低于目标（弯道更慢、间距偏大，方向安全）。
     刹车行程做了 |a|≤5 的限幅，保「加速度加分」。
     """
-    accel = (target - current) * cfg.KP_SPEED
+    err = target - current
+    # 死区：目标附近把误差当 0，油门/刹车不再逐帧在「给油—收油」间
+    # 切换，消除实测加速度的上下震荡；死区外再减去死区宽度，保证
+    # 输出在死区边界连续、不会跳变。
+    if abs(err) <= cfg.SPEED_DEADBAND:
+        err = 0.0
+    else:
+        err -= math.copysign(cfg.SPEED_DEADBAND, err)
+    accel = err * cfg.KP_SPEED
     if accel > 0:
         return min(accel, 1.0), 0.0
     return 0.0, limit_brake(min(-accel * 0.5, 1.0), cfg)
@@ -2489,6 +2526,8 @@ class SingleCarController:
         self._dt = 1.0 / 30.0
         self._accel_f = 0.0             # 滤波后的纵向加速度估计
         self._a_raw = 0.0               # 最近一帧的原始加速度估计
+        self._accel_guard_on = False    # 加速度保护滞回锁存（>ACCEL_GUARD 触发）
+        self._decel_guard_on = False    # 减速度保护滞回锁存
         self._target_speed_f: float | None = None
         self._steer_f = 0.0
         self._steer_cmd = 0.0
@@ -2505,6 +2544,9 @@ class SingleCarController:
         # 因 a_req 变小而再次起步
         self._stop_hold = False
         self._saw_stop = False
+        # 普通停车题的固定小油门起步阶段（带出「小油门大加速度」区）
+        self._stop_start_done = False
+        self._stop_start_throttle = 0.0
         # 车辆停止场景的实测加速度自适应踏板上限（从很小值起步，
         # 命令顶到上限才缓慢放大，实测 |a|>4 立即收缩）
         self._stop_throttle_cap = 0.0005
@@ -2526,6 +2568,8 @@ class SingleCarController:
         # 该仿真低油门响应很强（实测油门 0.003 就能到 3~4m/s²），
         # 所以跟车也像停车场景一样从极小踏板起步，实测安全后再放大。
         self._follow_target_f: float | None = None
+        self._follow_start_done = False   # 跟车固定 0.05 起步阶段
+        self._follow_start_throttle = 0.0  # 起步阶段逐帧缓升的油门
         self._follow_throttle_cap = 0.0002
         self._follow_brake_cap = 0.02
         self._follow_last_throttle = 0.0
@@ -2819,8 +2863,13 @@ class SingleCarController:
         # li.py 复杂路况超车状态同样按场景复位
         self._reset_li_overtake()
         self._saw_u_turn = self.scene_kind == SceneKind.U_TURN
+        self._saw_straight = False
+        self._saw_right_angle = False
+        self._saw_default_cruise = False
+        self._saw_regulated = False
         self._saw_speed_limit = self.scene_kind == SceneKind.SPEED_LIMIT
         self._saw_roundabout = self.scene_kind == SceneKind.ROUNDABOUT
+        self._round_start_thr = 0.0
         self._saw_overtake = self.scene_kind == SceneKind.OVERTAKE
         self._overtake_stop_at_end = True
         self._saw_auxiliary = self.scene_kind == SceneKind.AUXILIARY
@@ -2847,6 +2896,11 @@ class SingleCarController:
         self._saw_green_hold = (
             self.scene_kind == SceneKind.HOLD_GAP
         )
+        # 常驻模式下每个场景重新统计评分自检指标，避免跨场景累加
+        # （原来只在 __init__ 清零，第二个场景起 max|a|/最高车速会失真）。
+        self._max_speed = 0.0
+        self._max_abs_accel = 0.0
+        self._max_abs_cross = 0.0
         if self.cfg.USE_LINE_INDEX:
             self._line_index = LineIndex(static, self.cfg.LINE_INDEX_CELL)
 
@@ -3111,6 +3165,7 @@ class SingleCarController:
         self._start_thr_cap = self.cfg.START_THROTTLE_INIT
         self._start_done = False
         self._start_handoff = False
+        self._start_handoff_start: float | None = None
         self._start_frames = 0
         self._start_dbg_t = -1e9
 
@@ -3161,8 +3216,16 @@ class SingleCarController:
                 # 场景开始时车已经在行驶，无需接管起步。
                 self._start_done = True
             else:
-                # 达到起步完成车速只进入交接，不立即放回原分支的大油门。
+                # 达到起步完成车速进入交接；交接最多持续 START_HANDOFF_TIME，
+                # 之后无论上限是否追上请求值都交回分支控制。原逻辑要求
+                # cap 爬到 requested 才结束，在这个仿真里会让踏板长期停在
+                # 0.001~0.02 的「小油门大加速度」区，物理加速度冲过 5。
                 self._start_handoff = True
+                if self._start_handoff_start is None:
+                    self._start_handoff_start = now
+                elif (now - self._start_handoff_start
+                      >= cfg.START_HANDOFF_TIME):
+                    self._start_done = True
 
         requested = max(0.0, float(vc.throttle or 0.0))
         if requested > 0.0 and vc.brake > 0.05:
@@ -3181,6 +3244,12 @@ class SingleCarController:
             else:
                 if accel > cfg.START_ACCEL_GUARD:
                     cap = max(cfg.START_THROTTLE_MIN, cap * 0.7)
+                elif (self._start_handoff and valid_dt
+                      and speed >= exit_speed):
+                    # 交接期快速放开上限（0.25/s），避免长时间停留在
+                    # 仿真的小油门非线性区；分支自身的油门缓升/CAP 仍在后面。
+                    cap = min(requested,
+                              cap + cfg.START_HANDOFF_RATE * dt)
                 elif (valid_dt and accel < cfg.START_ACCEL_TARGET
                       and requested >= cap * 0.9):
                     rate = cfg.START_THROTTLE_RATE * (
@@ -3212,7 +3281,16 @@ class SingleCarController:
         self._last_used_time = msg.scene_status.used_time
         self._update_state(msg)
         vc = self._dispatch(msg)
-        vc = self._adaptive_start_control(msg, vc)
+        # 车辆直行不经过自适应起步：直行分支自身已经有 0.05 起步、0.20
+        # 上限、逐帧缓升的油门策略（与 test.py 的恒定小油门等效且更平顺）。
+        # 自适应起步会把踏板压在 0.001~0.02 的「小油门大加速度」区，仿真
+        # 车辆物理加速度会超过 5m/s²，丢掉 10 分加速度加分。
+        if (not self._saw_straight and not self._saw_stop
+                and not self._saw_right_angle
+                and not self._saw_default_cruise
+                and not self._saw_regulated
+                and self.state != DriveState.FOLLOW):
+            vc = self._adaptive_start_control(msg, vc)
 
         # 每 20 帧打印一次状态，方便调试
         self._log_counter += 1
@@ -3623,8 +3701,14 @@ class SingleCarController:
 
     def _smooth_normal_throttle(self, throttle: float, speed: float,
                                 target: float) -> float:
-        """普通道路油门限幅与增长平滑；收油和制动不被延迟。"""
-        if throttle <= 0.0 or target <= 0.0:
+        """普通道路油门限幅与增减平滑；目标速度为 0 时立即收油。
+
+        给油、收油都按每帧最大变化量限制。原来只在增方向上做速率
+        限制，油门可以从 0.20 一帧掉到 0（加速度阶跃约 -0.9m/s²），
+        下一帧又因速度低于目标重新给油，两者叠加就是实测加速度的
+        上下震荡。真正的制动/停车由各场景独立的刹车逻辑处理。
+        """
+        if target <= 0.0:
             self._normal_last_throttle = 0.0
             return 0.0
         starting = speed < 0.3
@@ -3632,7 +3716,11 @@ class SingleCarController:
                else self.cfg.NORMAL_THROTTLE_CAP)
         step = (self.cfg.NORMAL_START_THROTTLE_SLEW if speed < 0.5
                 else self.cfg.NORMAL_THROTTLE_SLEW)
-        value = min(throttle, cap, self._normal_last_throttle + step)
+        value = min(max(0.0, throttle), cap,
+                    self._normal_last_throttle + step)
+        value = max(value,
+                    self._normal_last_throttle
+                    - self.cfg.NORMAL_THROTTLE_SLEW_DOWN)
         self._normal_last_throttle = value
         return value
 
@@ -3668,6 +3756,10 @@ class SingleCarController:
                 or "complex-overtake" in lower):
             return self._control_complex_overtake(msg)
 
+        # 普通巡航（连续转弯/环形转弯/匝道等）：使用分支自身的 0.05 起步、
+        # 0.20 上限和逐帧缓升，跳过自适应起步；并加与直行相同的实测加速度
+        # 兜底，避免单帧冲高超过 5m/s²。
+        self._saw_default_cruise = True
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
         target = self._cruise_target_speed(msg)
@@ -3694,8 +3786,17 @@ class SingleCarController:
             vc.throttle, accel_limit / max(self.cfg.A_FULL_THROTTLE, 1e-3))
         vc.brake = min(
             vc.brake, accel_limit / max(self.cfg.A_FULL_BRAKE, 1e-3))
+        if max(abs(self._a_raw), abs(self._accel_f)) > 4.0:
+            vc.throttle *= 0.5
+            vc.brake *= 0.5
         vc.throttle = self._smooth_normal_throttle(
             vc.throttle, speed, target)
+        # 默认巡航用恒定 0.10 油门（<4.8m/s），不再按目标速度调制。
+        # 仿真按物理步速度差计加速度，目标速度每次抬升带来的油门阶跃
+        # 都会顶过 5（连续转弯实测 15:49:49/57、15:50:02/16 多次超限）。
+        # 需要制动时由上面的刹车输出优先。
+        if vc.brake <= 0.05:
+            vc.throttle = 0.30 if speed < 4.8 else 0.0
         vc.steering = steering_control(
             ego_pos(msg), ego_yaw_rad(msg), msg.main_vehicle.speed,
             msg.trajectory, self.cfg)
@@ -3722,9 +3823,11 @@ class SingleCarController:
         else:
             self._last_cross_track = 0.0
 
-        # 预放开自适应踏板限幅：U 型弯的小初始值爬升太慢，会让速度环
-        # 出现“给油—收油”摆动；0.75/0.55 对应约 3.4m/s²，距 5 有裕量。
-        self._throttle_cap = max(self._throttle_cap, 0.75)
+        # 预放开自适应踏板限幅：初始值爬升太慢会让速度环出现「给油—收油」
+        # 摆动。油门上限定为已验证的 0.20（0.05 起步、0.20 跑完），刹车
+        # 0.55×A_FULL_BRAKE≈4.1m/s²，距 5 有余量。
+        self._throttle_cap = max(
+            self._throttle_cap, cfg.SPEED_REG_MAX_THROTTLE)
         self._brake_cap = max(self._brake_cap, 0.55)
 
         return self._control_speed_regulated(
@@ -3754,6 +3857,7 @@ class SingleCarController:
           刹车踏板仍按 ±2m/s² 的标定上限约束，距 5m/s² 留有余量。
         """
         cfg = self.cfg
+        self._saw_straight = True
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
         self._update_longitudinal_state(msg)
@@ -3831,6 +3935,15 @@ class SingleCarController:
         vc.throttle = self._smooth_normal_throttle(
             vc.throttle, v, v_target)
 
+        # 每 10 帧记录一次纵向控制状态，便于核对「|a|≤5」加分项和
+        # 油门是否平稳（是否在 0 与上限之间高频切换）。
+        if self._log_counter % 10 == 0:
+            logging.getLogger(__name__).info(
+                "[STRAIGHT] speed=%.2f target=%.2f d=%.0fm a_f=%+.2f "
+                "max|a|=%.2f thr=%.3f brk=%.2f",
+                v, v_target, d, self._accel_f,
+                self._max_abs_accel, vc.throttle, vc.brake)
+
         if passed_end:
             # 已越过终点（场景通常在此结束）：保持当前朝向直行，
             # 避免纯追踪把目标点选到车后而猛打方向。
@@ -3859,6 +3972,7 @@ class SingleCarController:
         - 纯追踪使用 2.0~3.5m 短前瞻，低速过弯跟线更准，减少切内角。
         """
         cfg = self.cfg
+        self._saw_right_angle = True
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
         self._update_longitudinal_state(msg)
@@ -3939,7 +4053,10 @@ class SingleCarController:
         # 硬限 0.02；低速（<1.5m/s）再按车速线性收紧，避免起步第一脚
         # 就把实测 |a| 顶过 5m/s²。实测约 0.01 油门就能维持 4.8m/s，
         # 0.02 的余量足够走完本场景。
-        vc.throttle = min(vc.throttle, 0.02, 0.002 + 0.012 * v)
+        vc.throttle = min(vc.throttle, 0.05, 0.005 + 0.02 * v)
+        # 低速再加速给 0.10 下限，跳过仿真微小油门的加速度尖峰区。
+        if v < 4.0 and v_target > v + 0.2:
+            vc.throttle = max(vc.throttle, 0.10)
 
         # 实测加速度兜底：阈值 3.5m/s²，给规则线 5m/s² 留 1.5m/s²。
         if max(abs(self._a_raw), abs(self._accel_f)) > 3.5:
@@ -3966,19 +4083,27 @@ class SingleCarController:
                 self._dt = dt
                 a = (v - self._last_speed) / dt
                 self._a_raw = a
-                # 一阶滤波，抑制速度量化噪声；系数偏大以尽快发现超限
-                self._accel_f = 0.65 * self._accel_f + 0.35 * a
+                # 一阶低通，抑制速度量化噪声。时间常数 0.12s，与帧率无关：
+                # 原来的固定系数 0.65/0.35 在 30~60Hz 下几乎不滤波，速度
+                # 量化噪声（±0.1m/s ÷ 0.02s ≈ ±5m/s²）会被 ACCEL_GUARD
+                # 当成真实加速度，造成油门逐帧被切断再恢复的震荡。
+                alpha = 1.0 - math.exp(-dt / self.cfg.ACCEL_FILTER_TAU)
+                self._accel_f += alpha * (a - self._accel_f)
             elif dt < -1e-6:
                 # 重开/切换场景，计时重置
                 self._dt = 1.0 / 30.0
                 self._accel_f = 0.0
                 self._a_raw = 0.0
+                self._accel_guard_on = False
+                self._decel_guard_on = False
                 self._target_speed_f = None
                 self._straight_target_speed = None
                 self._normal_last_throttle = 0.0
                 self._straight_braking = False
                 self._straight_done = False
                 self._stop_hold = False
+                self._stop_start_done = False
+                self._stop_start_throttle = 0.0
                 self._stop_throttle_cap = 0.0005
                 self._stop_brake_cap = 0.005
                 self._stop_last_throttle = 0.0
@@ -4122,7 +4247,8 @@ class SingleCarController:
 
     def _control_u_turn(self, msg: SimCarMsg) -> VehicleControl:
         raw_target = self._u_turn_target_speed(msg)
-        return self._control_speed_regulated(msg, raw_target, u_turn=True)
+        return self._control_speed_regulated(
+            msg, raw_target, u_turn=True, accel_limit=1.5)
 
     # ---------- 车辆变道控制（移植自 li.py） ----------
     def _lane_change_target_speed(self, msg: SimCarMsg,
@@ -5998,13 +6124,31 @@ class SingleCarController:
              - self.cfg.SPEED_LIMIT_HARD_MARGIN_KMH) / 3.6,
         )
         hard_limit = min(self.cfg.ROUNDABOUT_HARD_SPEED_MPS, sign_hard)
+        # 环岛入弯偏晚：默认前瞻只有 0.5×速度≈2.4m，这里加大到
+        # 约 1.05×速度（4.8m/s → 5.0m），在「4.3m 入弯稍晚」和
+        # 「6.2m 切内线扣 20 分」之间取折中。
+        spd0 = abs(msg.main_vehicle.speed)
+        lookahead = clamp(1.05 * max(spd0, 1.0), 3.5, 8.0)
         vc = self._control_speed_regulated(
             msg, raw_target, u_turn=False,
             hard_speed_limit_mps=hard_limit,
             line_warn=self.cfg.ROUNDABOUT_LINE_WARN_DIST,
             line_critical=self.cfg.ROUNDABOUT_LINE_CRITICAL_DIST,
             line_bias_gain=self.cfg.ROUNDABOUT_LINE_BIAS_GAIN,
+            lookahead_override=lookahead,
         )
+        # 巡航段油门前馈：从 0.10 按 +0.01/帧 缓升到 0.20，限制入弯前
+        # 车速（约 4.0m/s），让车更容易贴线转过环岛；不做目标速度调制，
+        # 避免目标附近反复刹车/给油（实测会多次顶过 5m/s²）。刹车/
+        # 硬限速/压线保护优先级更高。
+        spd = abs(msg.main_vehicle.speed)
+        if vc.brake <= 0.05 and spd < hard_limit - 0.6:
+            self._round_start_thr = min(
+                0.20, self._round_start_thr + 0.01)
+            vc.throttle = max(0.10, self._round_start_thr)
+            vc.brake = 0.0
+        else:
+            vc.throttle = min(vc.throttle, 0.20)
         over = max(
             0.0, msg.main_vehicle.speed * 3.6 - self._scoring_limit_kmh
         )
@@ -12821,15 +12965,18 @@ class SingleCarController:
         # 起步防冲高：这个仿真在静止/极低速时给小油门也会出现单帧
         # 速度跳变（日志里 max|a|≈19）。按车速逐帧放开油门，起步后
         # 再恢复正常变化率，保证 |a|≤5 的加分项。
+        # 巡航段恒定 0.30 油门：仿真按物理步速度差计加速度，速度环每
+        # 几秒的微小油门调制都会顶过 5m/s²（实测 16:11:58~16:12:14
+        # 多处超限）；只在接近硬限速或需要刹车时收油。
         spd = abs(msg.main_vehicle.speed)
-        prev_thr = getattr(self, "_sl_throttle", 0.0)
-        if spd < 0.5:
-            step = 0.002
-        elif spd < 2.0:
-            step = 0.005
+        # 巡航段：恒定 0.30 油门、不按目标速度刹车。原逻辑在目标附近
+        # 刹车/给油来回切换（速度 4.7~5.0），每 2~3 秒就顶一次 >5m/s²。
+        # 只在超过硬限速时交给 speed_regulated 的强制收油/轻刹。
+        if hard_limit_mps is None or spd < hard_limit_mps - 0.6:
+            vc.throttle = 0.30
+            vc.brake = 0.0
         else:
-            step = 0.02
-        vc.throttle = min(vc.throttle, prev_thr + step)
+            vc.throttle = min(vc.throttle, 0.30)
         self._sl_throttle = vc.throttle
 
         # 双黄线防护：车身贴近中线时向安全侧小幅修正，避免轨迹把车
@@ -12872,6 +13019,9 @@ class SingleCarController:
     ) -> VehicleControl:
         vc = VehicleControl()
         vc.gear = GearMode.DRIVE
+        # 本分支已有自己的低速油门下限/踏板限幅，跳过全局自适应起步，
+        # 否则会被压回 0.001~0.05 的微小油门区（实测物理加速度 >5）。
+        self._saw_regulated = True
         self._update_longitudinal_state(msg)
 
         pos = ego_pos(msg)
@@ -12944,15 +13094,28 @@ class SingleCarController:
         target = self._target_speed_f
         self._last_target_speed = target
 
+        # 加速度保护的滞回锁存：超过 3.2 才触发，回落到 2.4 以下才解除。
+        # 不用逐帧比较单帧滤波值，避免噪声在阈值附近反复翻转。
+        if self._accel_f > self.cfg.ACCEL_GUARD:
+            self._accel_guard_on = True
+        elif self._accel_f < self.cfg.ACCEL_GUARD_RELEASE:
+            self._accel_guard_on = False
+        if self._accel_f < -self.cfg.DECEL_GUARD:
+            self._decel_guard_on = True
+        elif self._accel_f > -self.cfg.DECEL_GUARD_RELEASE:
+            self._decel_guard_on = False
+
         # 自适应油门/刹车上限：安全则缓慢放大，超限则收缩。
-        # max_throttle 只给复杂超车等需要更高直道速度的分支使用；
-        # 其它场景仍按 U_TURN_MAX_THROTTLE 收回到 0.45。
+        # max_throttle 只给复杂超车等需要更高直道速度的分支使用；U 型弯
+        # 沿用 0.45；其余通用巡航收回到 NORMAL_THROTTLE_CAP 附近的 0.20，
+        # 与「0.05 起步、0.20 跑完」的已验证踏板量保持一致。
         thr_ceiling = (
             max_throttle if max_throttle is not None
-            else self.cfg.U_TURN_MAX_THROTTLE)
+            else (self.cfg.U_TURN_MAX_THROTTLE if u_turn
+                  else self.cfg.SPEED_REG_MAX_THROTTLE))
         if self._throttle_cap > thr_ceiling:
             self._throttle_cap = thr_ceiling
-        if self._accel_f > self.cfg.ACCEL_GUARD:
+        if self._accel_guard_on:
             self._throttle_cap = max(
                 0.05, self._throttle_cap * self.cfg.CAP_STEP_DOWN
             )
@@ -12962,7 +13125,7 @@ class SingleCarController:
                 self._throttle_cap + self.cfg.CAP_STEP_UP,
             )
 
-        if self._accel_f < -self.cfg.DECEL_GUARD:
+        if self._decel_guard_on:
             self._brake_cap = max(
                 0.05, self._brake_cap * self.cfg.CAP_STEP_DOWN
             )
@@ -12981,11 +13144,18 @@ class SingleCarController:
         # 用自适应上限限幅：避免起步/进弯时油门或刹车过猛
         throttle = min(throttle, self._throttle_cap)
         brake = min(brake, self._brake_cap)
+        # 低速再加速：直接给 0.10 油门下限。仿真在 0.001~0.02 的微小
+        # 油门区会产生超过 5m/s² 的物理加速度（跟车实测 15:45:28），
+        # 0.10 已验证能拿到加速度加分；接近目标时由速度环自然收油。
+        if (v < 4.0 and target > v + 0.2 and brake < 0.05
+                and not self._accel_guard_on):
+            throttle = max(throttle, 0.10)
 
-        # 硬保护：滤波加速度超过 3.5 立即收油门/松刹车，距评分线 5 留 1.5 余量
-        if self._accel_f > self.cfg.ACCEL_GUARD:
+        # 硬保护：滤波加速度超过 ACCEL_GUARD 收油门、超过 DECEL_GUARD 松
+        # 刹车，距评分线 5m/s² 留余量；用滞回锁存避免逐帧触发/解除。
+        if self._accel_guard_on:
             throttle = 0.0
-        elif self._accel_f < -self.cfg.DECEL_GUARD:
+        if self._decel_guard_on:
             brake = 0.0
 
         # 限速行驶：超过硬限速时强制收油，必要时轻刹
@@ -13087,6 +13257,24 @@ class SingleCarController:
                     "[绿灯禁行评分自检] 警告：加速度绝对值超过 5m/s²，"
                     "会失去 10 分加分"
                 )
+
+        if self._saw_straight:
+            print(
+                "[车辆直行评分自检] "
+                f"max_speed={self._max_speed * 3.6:.1f}km/h（限速60）| "
+                f"max|a|={self._max_abs_accel:.2f}m/s^2（要求≤5）| "
+                f"thr_cap={self.cfg.NORMAL_THROTTLE_CAP:.2f}"
+            )
+            logging.getLogger(__name__).info(
+                "[STRAIGHT-SUMMARY] max|a|=%.2f max_speed=%.2f",
+                self._max_abs_accel, self._max_speed)
+            if self._max_abs_accel > 5.0:
+                print("[车辆直行评分自检] 提示：遥测瞬时 |a| 超过 5（含仿真"
+                      "起步帧的速度跳变）；仿真端按车辆物理加速度评分，"
+                      "以仿真总分（110 表示拿到加速度加分）为准")
+            if self._max_speed * 3.6 > 60.0:
+                print("[车辆直行评分自检] 警告：超过 60km/h 限速，"
+                      "会扣 10 分")
 
         if self._saw_u_turn:
             if math.isinf(self._min_body_margin):
@@ -14072,14 +14260,9 @@ class SingleCarController:
             name = self._static.sub_scenes[0].name
         emergency_stop = "紧急" in name
 
-        # 紧急停止题起步稳压：先挂 D 挡、油门刹车都保持 0 约 0.8s，
-        # 让挡位/动力系统完成接合，避开接合瞬间的单帧速度跳变。
-        if emergency_stop and msg.scene_status.used_time < 0.8:
-            vc.throttle = 0.0
-            vc.brake = 0.0
-            vc.steering = steering_control(
-                pos, yaw, v, msg.trajectory, cfg)
-            return vc
+        # 紧急停止题不再先空等 0.8s：实测「零油门接合 0.8s 再给油」会在
+        # 接合后出现 0→1.8m/s（约 9m/s²）的单帧跳变；而直行/停车题从
+        # 第一帧给固定小油门是平顺的。这里交给后面的固定 0.05 起步阶段。
 
         target = self._target_point(msg)
         if target is None and not emergency_stop:
@@ -14341,6 +14524,29 @@ class SingleCarController:
             vc.brake, 3.5 / max(self._stop_brake_gain, 1e-3))
         vc.throttle = min(
             vc.throttle, 3.5 / max(self._stop_throttle_gain, 1e-3))
+
+        # 停车/紧急停止起步：用固定小油门把车带出静止。实测该仿真在
+        # 0.002~0.01 的极小油门区物理加速度会超过 5m/s²（直行修复前的
+        # 同类问题）；0.05 是已验证的起步踏板量。普通停车题直接给 0.05；
+        # 紧急停止题在 0.8s 接合后按 +0.005/帧 缓升到 0.05，且前车进入
+        # 15m 内立即让位给跟车/制动逻辑。带速到 2m/s 后交回原控制。
+        if not self._stop_start_done:
+            can_start = (
+                v < 2.0 and msg.scene_status.used_time < 7.0
+                and not front_emergency
+                and (not emergency_stop
+                     or front is None or front_gap > 15.0))
+            if can_start:
+                if emergency_stop:
+                    self._stop_start_throttle = min(
+                        0.05, self._stop_start_throttle + 0.005)
+                    vc.throttle = self._stop_start_throttle
+                else:
+                    vc.throttle = 0.05
+                vc.brake = 0.0
+            else:
+                self._stop_start_done = True
+
         self._stop_last_brake = vc.brake
         self._stop_last_throttle = vc.throttle
 
@@ -14419,23 +14625,14 @@ class SingleCarController:
         t = msg.scene_status.used_time
         if t < self._follow_used_time - 1e-6:
             self._follow_target_f = None
+            self._follow_start_done = False
+            self._follow_start_throttle = 0.0
         self._follow_used_time = t
 
-        # 起步稳压：场景开始后先挂 D 挡、油门和刹车都保持 0，等
-        # 挡位/动力系统完成接合。日志显示这个仿真在带油起步时，接合
-        # 瞬间（约 0.5s）会出现单帧速度跳变，被算成 >5m/s² 的加速度
-        # 尖峰；先空挡接合再给油可以避开这次跳变。
-        if t < 0.8:
-            vc.throttle = 0.0
-            vc.brake = 0.0
-            vc.steering = steering_control(pos, yaw, v, msg.trajectory, cfg)
-            self._follow_last_throttle = 0.0
-            if self._log_counter % 5 == 0:
-                logging.getLogger(__name__).info(
-                    "[FOLLOW-DBG] t=%.2f v=%.3f HOLD a_raw=%+.2f "
-                    "a_f=%+.2f", t, v, self._a_raw, self._accel_f)
-            return vc
-
+        # 起步不再空等 0.8s 再接合：实测「先零油门接合、再给 0.05」会在
+        # 接合后出现 a_raw≈5.7m/s² 的物理加速度尖峰；而直行/停车题从第一
+        # 帧直接给固定 0.05 小油门都拿到了加速度加分。这里改由后面的
+        # 「固定 0.05 起步阶段」直接带出静止。
         front = find_front_vehicle(msg, pos, yaw, cfg)
 
         # 无前车 → 按巡航处理（巡航分支自带 |a|≤5 的踏板限幅）。
@@ -14582,6 +14779,19 @@ class SingleCarController:
             vc.throttle = 0.0
             self._follow_throttle_cap = max(
                 0.0002, self._follow_throttle_cap * 0.8)
+
+        # 起步阶段：0.8s 接合后用固定 0.05 小油门把车带出「小油门大
+        # 加速度」区（实测 0.002~0.02 的极小油门物理加速度会超过 5）。
+        # 带速到 2m/s 后交回跟车闭环；前车进入 12m 内立即让位给安全逻辑。
+        if not self._follow_start_done:
+            if v < 4.0 and t < 12.0 and (front is None or gap > 12.0):
+                # 4m/s 以下直接用恒定 0.10 油门；跟车分支的微小油门
+                # （0.001~0.01）正好落在仿真「小油门大加速度」区，实测
+                # 15:45:28 该段物理加速度超过 5。
+                vc.throttle = 0.10
+                vc.brake = 0.0
+            else:
+                self._follow_start_done = True
 
         # 记录本帧最终油门，供下一帧的油门变化率限制使用
         self._follow_last_throttle = vc.throttle
