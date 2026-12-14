@@ -14932,7 +14932,12 @@ class SingleCarController:
                 qy + lane_dir[1] * staging_s + entry[1] * stage_off, 0.0)
 
             self._park_slot = slot
-            self._park_target = Vector3(center[0], center[1], 0.0)
+            # 倒车跟踪时车身稳定偏向车位一侧约 0.2m，直接停目标中心会
+            # 压到侧白线。把目标沿车位法向外移 0.15m，抵消跟踪偏差，
+            # 让车身最终落在车位中间；目标本身仍在车位宽度内。
+            bn_x, bn_y = -nose[1], nose[0]
+            self._park_target = Vector3(
+                center[0] + bn_x * 0.15, center[1] + bn_y * 0.15, 0.0)
             self._park_nose = nose
             self._park_axis = axis
             self._park_entry = entry
@@ -15079,9 +15084,8 @@ class SingleCarController:
                 staging_s = far_edge + half_len
             else:
                 staging_s = half_len + max(1.0, slot.length * 0.5)
-            # 起点向车位一侧偏移 0.5m：给倒车时车头向双黄线/道路边线
-            # 的外摆留出余量；仍与邻车保持足够距离。
-            start_lat = max(0.0, lateral - 0.5)
+            # 起点保持在车道中心线上：离停放车辆更远，避免车头扫到前车。
+            start_lat = lateral
             staging = Vector3(
                 qx + lane_dir[0] * staging_s
                 - entry[0] * (lateral - start_lat),
@@ -17257,28 +17261,23 @@ class SingleCarController:
                 vc.throttle = 0.0
                 vc.brake = 1.0
                 return self._park_parallel_limit(vc, speed)
-            if self._park_best_dist > 0.10:
-                # 最近点仍偏 0.1m 以上：进入低速微调，把车身挪到
-                # 车位中心，避免 2.5m 窄车位里车身压到白线。
-                print(f"[park-p] 最近仅 {self._park_best_dist:.2f}m，"
-                      f"进入低速微调")
-                self._park_phase = ParkPhase.ADJUST
-                self._park_phase_start = used
-                vc.throttle = 0.0
-                vc.brake = 1.0
-                vc.steering = 0.0
-                return self._park_parallel_limit(vc, speed)
-            print(f"[park-p] 越过目标点（最近 {self._park_best_dist:.2f}m），"
-                  f"停止倒车")
+            # 最近点已经足够近：直接保持，不再向前拉出微调，
+            # 避免坡道上越调越远。
+            print(f"[park-p] 最近 {self._park_best_dist:.2f}m，"
+                  f"停止倒车保持")
             return self._park_enter_hold(msg)
         if (self._park_best_dist <= 0.8
-                and d > self._park_best_dist + 0.60):
+                and d > self._park_best_dist + 0.10):
             if speed > 0.10:
                 vc.throttle = 0.0
                 vc.brake = 1.0
                 return self._park_parallel_limit(vc, speed)
-            if self._park_best_dist > 0.10:
-                # 最近仍有 0.1m 以上误差：低速微调到车位中心。
+            if self._park_best_dist <= 0.60:
+                print(f"[park-p] 最近 {self._park_best_dist:.2f}m，"
+                      f"停止倒车保持")
+                return self._park_enter_hold(msg)
+            ok, _why = self._park_vertical_pose_ok(msg)
+            if (not ok and self._park_adjust_shuttles < 1):
                 print(f"[park-p] 最近仅 {self._park_best_dist:.2f}m，"
                       f"进入低速微调")
                 self._park_phase = ParkPhase.ADJUST
@@ -17287,8 +17286,8 @@ class SingleCarController:
                 vc.brake = 1.0
                 vc.steering = 0.0
                 return self._park_parallel_limit(vc, speed)
-            print(f"[park-p] 越过目标点（最近 {self._park_best_dist:.2f}m），"
-                  f"停止倒车")
+            print(f"[park-p] 最近 {self._park_best_dist:.2f}m，"
+                  f"停止倒车保持")
             return self._park_enter_hold(msg)
         self._park_best_dist = min(self._park_best_dist, d)
 
